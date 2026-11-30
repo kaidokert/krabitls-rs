@@ -44,6 +44,11 @@ pub fn test_fixture(testable: fn() -> bool, name: &str) -> ! {
             riscv_semihosting::hprintln!("MEASUREMENT ERROR: counter unavailable");
             debug::exit(debug::EXIT_FAILURE);
         }
+        // `FootprintError` is `#[non_exhaustive]`.
+        Err(_) => {
+            riscv_semihosting::hprintln!("MEASUREMENT ERROR: unknown");
+            debug::exit(debug::EXIT_FAILURE);
+        }
     }
     // EXIT semihosting calls return on some QEMU builds; loop just in case.
     loop {
