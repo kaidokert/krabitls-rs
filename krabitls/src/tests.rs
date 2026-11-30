@@ -2528,7 +2528,7 @@ mod cipher_aes {
         #[test]
         fn rsa_sub_capacity_1024_sign_verify_round_trips() {
             use rsa::{
-                GenericRsaPrivateKey,
+                GenericPrivateKey,
                 modmath_support::{ModMathParams, public_key_ct_from_be_bytes},
                 pss::GenericSigningKey,
                 traits::FixedWidthUnsignedInt,
@@ -2552,7 +2552,7 @@ mod cipher_aes {
             let pubkey = public_key_ct_from_be_bytes::<SignBn>(&N1024, 65537).expect("pubkey");
             let d =
                 <SignBn as FixedWidthUnsignedInt>::try_from_be_bytes_vartime(&D1024).expect("d");
-            let priv_key = GenericRsaPrivateKey::from_public_and_d(pubkey, d);
+            let priv_key = GenericPrivateKey::from_public_and_d(pubkey, d);
             let sk = GenericSigningKey::<
                 Sha256,
                 SignBn,
