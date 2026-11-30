@@ -12,10 +12,10 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # PRs key on the PR number, pushes on the branch. Outside main a newer run
-  # cancels the one in flight; on main runs finish and only queued ones are
-  # superseded.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # On main a merge must not cancel the previous merge's CI, or main is left
+  # with no completed run; everywhere else a newer run supersedes the one in
+  # flight.
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
