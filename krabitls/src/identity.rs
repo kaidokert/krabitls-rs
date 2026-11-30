@@ -278,10 +278,7 @@ fn dns_name_matches(pattern: &[u8], hostname: &[u8]) -> bool {
             return false;
         }
         let label = &label_with_dot[..label_with_dot.len() - 1];
-        if label.is_empty() || label.contains(&b'.') {
-            return false;
-        }
-        true
+        !label.is_empty() && !label.contains(&b'.')
     } else {
         if pattern.contains(&b'*') {
             return false;
