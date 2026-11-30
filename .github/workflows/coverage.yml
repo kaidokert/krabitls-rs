@@ -9,6 +9,13 @@ on:
 
 name: Coverage
 
+concurrency:
+  # On main a merge must not cancel the previous merge's CI, or main is left
+  # with no completed run; everywhere else a newer run supersedes the one in
+  # flight.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   coverage:
     runs-on: ubuntu-latest
