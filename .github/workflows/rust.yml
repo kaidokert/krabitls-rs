@@ -24,14 +24,21 @@ jobs:
   pre-commit:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         persist-credentials: false
     - uses: dtolnay/rust-toolchain@stable
       with:
         components: rustfmt, clippy
     - uses: Swatinem/rust-cache@v2
-    - uses: pre-commit/action@v3.0.1
+    # Inlined from pre-commit/action@v3.0.1, which pins actions/cache@v4
+    # (Node 20) and has no newer release.
+    - run: pipx install pre-commit
+    - uses: actions/cache@v6
+      with:
+        path: ~/.cache/pre-commit
+        key: pre-commit-${{ hashFiles('.pre-commit-config.yaml') }}
+    - run: pre-commit run --show-diff-on-failure --color=always --all-files
 
   # Parallel matrix over the two axes that matter — carrier config (fixed
   # per-role default vs `bigint-heapless`) × a curated set of real deployment
@@ -66,7 +73,7 @@ jobs:
           - "cert-der,cipher-aes,jedisct,x25519-kx"                          # jedisct HKDF backend
           - "cert-der,cipher-aes,ip-host,x25519-kx"                          # IP-literal SAN matching
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         persist-credentials: false
     - uses: dtolnay/rust-toolchain@stable
@@ -94,7 +101,7 @@ jobs:
           - carrier: bnum
             features: "cert-der,cipher-aes,rsa,rsa-1024,rsa-4096,carrier-bnum,x25519-kx"
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         persist-credentials: false
     - uses: dtolnay/rust-toolchain@stable
@@ -116,7 +123,7 @@ jobs:
       matrix:
         features: ["", "rsa", "chacha20", "rsa,chacha20", "ecdsa,rsa", "p256-kx,ecdsa,rsa", "dtls"]
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         persist-credentials: false
     - uses: dtolnay/rust-toolchain@stable
@@ -138,7 +145,7 @@ jobs:
   fixtures:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         persist-credentials: false
     - uses: dtolnay/rust-toolchain@stable
