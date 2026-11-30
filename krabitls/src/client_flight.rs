@@ -297,8 +297,10 @@ fn sig_algs_offer(list: &[u8], scheme: u16) -> bool {
     if (list.len() & 1) != 0 {
         return false;
     }
-    list.chunks_exact(2)
-        .any(|c| u16::from_be_bytes([c[0], c[1]]) == scheme)
+    list.as_chunks::<2>()
+        .0
+        .iter()
+        .any(|c| u16::from_be_bytes(*c) == scheme)
 }
 
 /// Default policy: never authenticate. A server `CertificateRequest` aborts
