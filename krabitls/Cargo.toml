@@ -180,7 +180,7 @@ subtle = { version = "2.6", default-features = false }
 thiserror = { version = "2", default-features = false }
 signature = { version = "3", default-features = false }
 rand_core = { version = "0.10", default-features = false }
-krabipqc = { version = "0.1.5", default-features = false, optional = true }
+krabipqc = { version = "0.1.7", default-features = false, optional = true }
 krabiecdsa = { version = "0.8.0", default-features = false, optional = true }
 # ECDH-as-KEM types (Ciphertext/SharedKey/Array + traits) for the blinded P-256
 # key exchange; krabiecdsa exposes ECDH only through the `kem` traits.
