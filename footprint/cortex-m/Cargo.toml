@@ -135,7 +135,7 @@ required-features = ["chacha20", "mlkem", "mldsa", "canned-replay"]
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
 cortex-m-rt = "0.7"
 cortex-m-semihosting = "0.5"
-krabi-caliper = { version = "0.1.4", features = ["cortex-m", "semihosting", "stack"] }
+krabi-caliper = { version = "0.4.2", features = ["cortex-m", "semihosting", "stack"] }
 # Custom #[panic_handler] in src/lib.rs — drops the panic-semihosting
 # crate's core::fmt machinery (~3 KiB) while keeping the QEMU-FAILURE
 # exit on panic so CI surfaces failures rather than hanging.

@@ -68,6 +68,10 @@ pub fn test_fixture(testable: fn() -> bool, name: &str) {
         Err(krabi_caliper::FootprintError::Reporter(_)) => {
             measurement_failure("reporter failed");
         }
+        // `FootprintError` is `#[non_exhaustive]`.
+        Err(_) => {
+            measurement_failure("unknown");
+        }
     }
 }
 

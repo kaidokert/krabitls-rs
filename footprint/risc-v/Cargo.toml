@@ -104,7 +104,7 @@ riscv-rt = "0.18"
 # can take a critical section on QEMU's virt machine (single hart, no SMP).
 riscv = { version = "0.16", features = ["critical-section-single-hart"] }
 riscv-semihosting = "0.2"
-krabi-caliper = { version = "0.1.4", features = ["risc-v", "stack"] }
+krabi-caliper = { version = "0.4.2", features = ["risc-v", "stack"] }
 
 footprint_handshakes = { path = "../handshakes", default-features = false }
 
