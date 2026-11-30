@@ -9,6 +9,13 @@ on:
 
 name: Coverage
 
+concurrency:
+  # PRs key on the PR number, pushes on the branch. Outside main a newer run
+  # cancels the one in flight; on main runs finish and only queued ones are
+  # superseded.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   coverage:
     runs-on: ubuntu-latest
