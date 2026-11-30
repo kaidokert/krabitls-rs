@@ -34,7 +34,17 @@ jobs:
         components: llvm-tools
 
     - name: Install QEMU
-      run: sudo apt-get update && sudo apt-get install -y qemu-system-arm qemu-system-misc
+      # `qemu-system-misc` carried qemu-system-riscv32 up to Ubuntu 24.04; on
+      # 26.04 it moved to its own package. Ask for it only when the binary is
+      # missing, so the step works on either image, and fail loudly rather than
+      # leaving the RISC-V run to die with "No such file or directory".
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y qemu-system-arm qemu-system-misc
+        command -v qemu-system-riscv32 >/dev/null \
+          || sudo apt-get install -y qemu-system-riscv
+        command -v qemu-system-arm
+        command -v qemu-system-riscv32
 
     - uses: actions/cache@v6
       with:
