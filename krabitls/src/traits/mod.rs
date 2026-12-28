@@ -41,6 +41,7 @@ pub use kx::{KxBackend, KxGroup};
 pub use time::TimeSource;
 pub use verify_provider::{
     Ed25519, SigAlgo, SigVerifierProvider, Unsupported, VerifierBackend, VerifyProviderError,
+    WithoutEd25519,
 };
 // The per-algorithm markers are part of the public custom-backend surface but
 // in-crate code reaches them via `verify_provider::` directly, so silence the

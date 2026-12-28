@@ -365,6 +365,7 @@ where
 mod tests {
     use super::*;
     use crate::backends::RustCrypto;
+    use crate::traits::verify_provider::WithoutEd25519;
 
     const PK_A: [u8; 32] = [0xAA; 32];
     const PK_B: [u8; 32] = [0xBB; 32];
@@ -638,6 +639,37 @@ mod tests {
             )
             .expect_err("self-sig over wrong tbs"),
             PinOrSelfSignedError::SelfSignatureInvalid
+        );
+    }
+
+    /// RFC 8032 §7.1 test 1, standing in for a certificate: the signature
+    /// is over the empty `tbs`.
+    #[test]
+    fn self_signed_ed25519_is_refused_by_a_backend_without_ed25519() {
+        const PUBKEY: [u8; 32] =
+            crate::hex_decode("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+        const SIGNATURE: [u8; 64] = crate::hex_decode(concat!(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155",
+            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+        ));
+        let chain = [CertView::Ed25519 {
+            tbs: &[],
+            signature: &SIGNATURE,
+            pubkey: &PUBKEY,
+            san: None,
+            validity_der: &[],
+        }];
+        let strategy = PinOrSelfSigned::self_signed();
+
+        assert_eq!(
+            <PinOrSelfSigned as TrustRootDecision<RustCrypto>>::accept_chain(&strategy, &chain),
+            Ok(())
+        );
+        assert_eq!(
+            <PinOrSelfSigned as TrustRootDecision<WithoutEd25519<RustCrypto>>>::accept_chain(
+                &strategy, &chain
+            ),
+            Err(PinOrSelfSignedError::SelfSignatureInvalid)
         );
     }
 

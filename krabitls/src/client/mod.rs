@@ -74,7 +74,7 @@ pub use crate::traits::verify_strategy::MlDsaKeyMaterial;
 pub use crate::traits::verify_strategy::RsaKeyMaterial;
 pub use crate::traits::{
     AeadBackend, Ed25519, SigAlgo, SigVerifierProvider, Unsupported, VerifierBackend,
-    VerifyProviderError,
+    VerifyProviderError, WithoutEd25519,
 };
 // Key-exchange backend surface, symmetric with `AeadBackend`: the aggregate a
 // custom `ClientConfig::Kx` names, the per-group trait it wires, and the bundled

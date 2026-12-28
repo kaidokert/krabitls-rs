@@ -5,7 +5,7 @@ use crate::client_flight::{ClientAuthPolicy, ClientAuthSign};
 use crate::connection::ConnectionError;
 use crate::connection::Init;
 use crate::connection::TlsConnection;
-use crate::traits::verify_provider::MaybeEcdsaBackend;
+use crate::traits::verify_provider::{MaybeEcdsaBackend, VerifierBackend};
 use crate::traits::verify_strategy::VerifyStrategy;
 use crate::traits::{KxBackend, KxGroup};
 
@@ -159,6 +159,7 @@ where
             ecdhe,
         );
 
+        let () = <C::Verifiers as VerifierBackend>::OFFERS_A_SCHEME;
         let opts = crate::ClientHelloOptions {
             hostname: Some(params.hostname.as_bytes()),
             record_size_limit: Some(our_recv_limit.get()),
@@ -166,6 +167,7 @@ where
             alpn: params.alpn,
             suites,
             omit_ecdsa_p384: !<C::Verifiers as MaybeEcdsaBackend>::OFFERS_ECDSA_P384,
+            omit_ed25519: !<C::Verifiers as VerifierBackend>::OFFERS_ED25519,
             #[cfg(feature = "mlkem")]
             mlkem_ek: Some(mlkem_ek),
             // P-256 rides as a second key_share only when X25519 is primary;
