@@ -5,6 +5,7 @@ use crate::client_flight::{ClientAuthPolicy, ClientAuthSign};
 use crate::connection::ConnectionError;
 use crate::connection::Init;
 use crate::connection::TlsConnection;
+use crate::traits::verify_provider::MaybeEcdsaBackend;
 use crate::traits::verify_strategy::VerifyStrategy;
 use crate::traits::{KxBackend, KxGroup};
 
@@ -164,6 +165,7 @@ where
             session_id: session_id.as_ref(),
             alpn: params.alpn,
             suites,
+            omit_ecdsa_p384: !<C::Verifiers as MaybeEcdsaBackend>::OFFERS_ECDSA_P384,
             #[cfg(feature = "mlkem")]
             mlkem_ek: Some(mlkem_ek),
             // P-256 rides as a second key_share only when X25519 is primary;

@@ -100,6 +100,7 @@ impl<'a> Cursor<'a> {
 /// cipher_suites compression extensions` (RFC 9147 §5.3 keeps DTLS 1.2's
 /// `legacy_cookie` field, always empty in 1.3; the real cookie rides the
 /// cookie extension).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_client_hello(
     random: &[u8; 32],
     x25519_pub: &[u8; 32],
@@ -107,6 +108,7 @@ pub(crate) fn write_client_hello(
     session_id: Option<&[u8; LEGACY_SESSION_ID_LEN]>,
     cookie: Option<&[u8]>,
     client_cid: Option<&[u8]>,
+    offer_ecdsa_p384: bool,
     out: &mut [u8],
 ) -> Result<usize, ClientHelloError> {
     let mut c = Cursor::new(out);
@@ -159,8 +161,12 @@ pub(crate) fn write_client_hello(
     #[cfg(feature = "ecdsa")]
     {
         c.u16(SIG_SCHEME_ECDSA_P256);
-        c.u16(SIG_SCHEME_ECDSA_P384);
+        if offer_ecdsa_p384 {
+            c.u16(SIG_SCHEME_ECDSA_P384);
+        }
     }
+    #[cfg(not(feature = "ecdsa"))]
+    let _ = offer_ecdsa_p384;
     #[cfg(feature = "rsa")]
     c.u16(SIG_SCHEME_RSA_PSS_RSAE_SHA256);
     let sa_list_len = (c.pos - sa_start) as u16;
@@ -359,6 +365,8 @@ mod tests {
     use super::*;
     use crate::consts::CIPHER_AES_128_GCM_SHA256;
     use crate::dtls::framing::{HS_HEADER_LEN, HandshakeHeader, PlaintextRecord};
+    #[cfg(feature = "ecdsa")]
+    use crate::tests::{offered_sig_schemes, offers};
 
     #[test]
     fn client_hello_body_is_well_formed() {
@@ -372,6 +380,7 @@ mod tests {
             None,
             None,
             None,
+            true,
             &mut body,
         )
         .unwrap();
@@ -394,6 +403,31 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "ecdsa")]
+    #[test]
+    fn client_hello_offers_p384_only_when_asked() {
+        let write = |offer| {
+            let mut body = [0u8; 256];
+            let n = write_client_hello(
+                &[0x11; 32],
+                &[0x22; 32],
+                CIPHER_AES_128_GCM_SHA256,
+                None,
+                None,
+                None,
+                offer,
+                &mut body,
+            )
+            .unwrap();
+            let schemes = offered_sig_schemes(&body[..n]);
+            assert!(offers(schemes, SIG_SCHEME_ECDSA_P256));
+            assert_eq!(offers(schemes, SIG_SCHEME_ECDSA_P384), offer);
+            (n, schemes.len())
+        };
+        let (len, schemes_len) = write(true);
+        assert_eq!(write(false), (len - 2, schemes_len - 2));
+    }
+
     #[test]
     fn over_long_cid_is_rejected_not_truncated() {
         let random = [0x11u8; 32];
@@ -407,6 +441,7 @@ mod tests {
             None,
             None,
             Some(&cid),
+            true,
             &mut body,
         );
         assert_eq!(err, Err(ClientHelloError::CidTooLong));
@@ -424,6 +459,7 @@ mod tests {
             None,
             None,
             None,
+            true,
             &mut body,
         )
         .unwrap();
@@ -469,6 +505,7 @@ mod tests {
             None,
             None,
             None,
+            true,
             &mut a,
         )
         .unwrap();
@@ -479,6 +516,7 @@ mod tests {
             None,
             Some(&cookie),
             None,
+            true,
             &mut b,
         )
         .unwrap();
@@ -600,6 +638,7 @@ mod tests {
             None,
             cookie,
             None,
+            true,
             &mut body,
         )
         .unwrap();
@@ -767,6 +806,7 @@ mod tests {
             None,
             None,
             None,
+            true,
             &mut ch1,
         )
         .unwrap();
@@ -785,6 +825,7 @@ mod tests {
             None,
             Some(&cookie),
             None,
+            true,
             &mut ch2,
         )
         .unwrap();
@@ -861,6 +902,7 @@ mod tests {
             None,
             None,
             None,
+            true,
             &mut ch1,
         )
         .unwrap();
@@ -878,6 +920,7 @@ mod tests {
             None,
             Some(&cookie),
             None,
+            true,
             &mut ch2,
         )
         .unwrap();
@@ -985,6 +1028,7 @@ mod tests {
             None,
             None,
             None,
+            true,
             &mut ch1,
         )
         .unwrap();
@@ -1002,6 +1046,7 @@ mod tests {
             None,
             Some(&cookie),
             None,
+            true,
             &mut ch2,
         )
         .unwrap();

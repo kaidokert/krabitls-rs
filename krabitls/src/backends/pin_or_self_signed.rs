@@ -4,13 +4,17 @@
 //! accepts a leaf whose outer signature verifies against its own pubkey.
 //! Both are single-cert-chain only; rejects anything longer.
 
+#[cfg(feature = "ecdsa")]
+use crate::backends::ecdsa_verify::EcdsaDerSig;
 use crate::traits::cert::CertView;
+#[cfg(feature = "mldsa")]
+use crate::traits::verify_provider::MlDsa;
 #[cfg(feature = "rsa")]
 use crate::traits::verify_provider::Rsa;
+#[cfg(feature = "ecdsa")]
+use crate::traits::verify_provider::{EcdsaP256, EcdsaP384};
 use crate::traits::verify_provider::{Ed25519, SigVerifierProvider, VerifierBackend};
 use crate::traits::verify_strategy::TrustRootDecision;
-#[cfg(feature = "ecdsa")]
-use sha2::{Digest, Sha256, Sha384};
 use signature::Verifier;
 use subtle::ConstantTimeEq;
 
@@ -317,7 +321,7 @@ where
             ..
         } => {
             // Pure ML-DSA over the TBS, empty context — no outer-alg to classify.
-            let v = crate::backends::mldsa_verify::MlDsaVerifierKey::new(pubkey)
+            let v = <P as SigVerifierProvider<MlDsa>>::prepare(pubkey)
                 .map_err(|_| PinOrSelfSignedError::MlDsaVerifierInvalid)?;
             v.verify(tbs, &crate::backends::mldsa_verify::MlDsaSig(signature))
                 .map_err(|_| PinOrSelfSignedError::SelfSignatureInvalid)
@@ -331,8 +335,12 @@ where
             pubkey,
             ..
         } => {
-            let digest = Sha256::digest(tbs);
-            crate::backends::ecdsa_verify::verify_p256(pubkey, &digest, signature)
+            let pubkey = (*pubkey)
+                .try_into()
+                .map_err(|_| PinOrSelfSignedError::SelfSignatureInvalid)?;
+            let v = <P as SigVerifierProvider<EcdsaP256>>::prepare(pubkey)
+                .map_err(|_| PinOrSelfSignedError::SelfSignatureInvalid)?;
+            v.verify(tbs, &EcdsaDerSig(signature))
                 .map_err(|_| PinOrSelfSignedError::SelfSignatureInvalid)
         }
         #[cfg(feature = "ecdsa")]
@@ -342,8 +350,12 @@ where
             pubkey,
             ..
         } => {
-            let digest = Sha384::digest(tbs);
-            crate::backends::ecdsa_verify::verify_p384(pubkey, &digest, signature)
+            let pubkey = (*pubkey)
+                .try_into()
+                .map_err(|_| PinOrSelfSignedError::SelfSignatureInvalid)?;
+            let v = <P as SigVerifierProvider<EcdsaP384>>::prepare(pubkey)
+                .map_err(|_| PinOrSelfSignedError::SelfSignatureInvalid)?;
+            v.verify(tbs, &EcdsaDerSig(signature))
                 .map_err(|_| PinOrSelfSignedError::SelfSignatureInvalid)
         }
     }
@@ -429,6 +441,112 @@ mod tests {
             accepted.is_ok(),
             "leaf-pin must accept despite the unparseable upper cert",
         );
+    }
+
+    #[cfg(feature = "ecdsa")]
+    mod ecdsa_backend {
+        use super::*;
+        use crate::backends::DerCert;
+        use crate::traits::CertParser;
+        use crate::traits::verify_provider::{
+            EcdsaP256, EcdsaP384, Unsupported, VerifyProviderError, WithoutP384,
+        };
+        use crate::traits::verify_strategy::{CertChainView, SafeStrategy, VerifyStrategy};
+
+        const P256_SELF_SIGNED: &[u8] = include_bytes!("../../../testdata/certs_chain/ca0.der");
+        const P384_SELF_SIGNED: [u8; 494] = crate::hex_decode(include_str!(
+            "../../../testdata/certs_ecdsa/p384_self_signed.hex"
+        ));
+
+        /// The built-in backend with P-256 taken out.
+        struct WithoutP256;
+
+        impl SigVerifierProvider<EcdsaP256> for WithoutP256 {
+            const SUPPORTED: bool = false;
+            type Verifier = Unsupported;
+
+            fn prepare(_: &[u8; 65]) -> Result<Unsupported, VerifyProviderError> {
+                Err(VerifyProviderError)
+            }
+        }
+
+        macro_rules! forwards {
+            ($($(#[$cfg:meta])? $algo:ty),+ $(,)?) => {$(
+                $(#[$cfg])?
+                impl SigVerifierProvider<$algo> for WithoutP256 {
+                    type Verifier = <RustCrypto as SigVerifierProvider<$algo>>::Verifier;
+
+                    fn prepare(
+                        pubkey: <$algo as crate::traits::SigAlgo>::Pubkey<'_>,
+                    ) -> Result<Self::Verifier, VerifyProviderError> {
+                        <RustCrypto as SigVerifierProvider<$algo>>::prepare(pubkey)
+                    }
+                }
+            )+};
+        }
+
+        forwards!(
+            Ed25519,
+            EcdsaP384,
+            #[cfg(feature = "rsa")]
+            Rsa,
+            #[cfg(feature = "mldsa")]
+            MlDsa,
+        );
+
+        fn self_signed<P: VerifierBackend>(der: &[u8]) -> Result<(), PinOrSelfSignedError> {
+            let chain = [DerCert::parse(der).expect("fixture parses")];
+            <PinOrSelfSigned as TrustRootDecision<P>>::accept_chain(
+                &PinOrSelfSigned::self_signed(),
+                &chain,
+            )
+        }
+
+        #[test]
+        fn self_signature_is_checked_by_the_backend() {
+            assert_eq!(self_signed::<RustCrypto>(P256_SELF_SIGNED), Ok(()));
+            assert_eq!(self_signed::<RustCrypto>(&P384_SELF_SIGNED), Ok(()));
+            assert_eq!(
+                self_signed::<WithoutP256>(P256_SELF_SIGNED),
+                Err(PinOrSelfSignedError::SelfSignatureInvalid)
+            );
+            assert_eq!(self_signed::<WithoutP256>(&P384_SELF_SIGNED), Ok(()));
+            assert_eq!(
+                self_signed::<WithoutP384<RustCrypto>>(&P384_SELF_SIGNED),
+                Err(PinOrSelfSignedError::SelfSignatureInvalid)
+            );
+            assert_eq!(
+                self_signed::<WithoutP384<RustCrypto>>(P256_SELF_SIGNED),
+                Ok(())
+            );
+        }
+
+        /// A pin matches by bytes alone, so it is the leaf's verifier that a
+        /// backend without P-384 refuses.
+        #[test]
+        fn a_pinned_p384_leaf_is_refused_by_a_backend_without_p384() {
+            let CertView::EcdsaP384 { pubkey, .. } = DerCert::parse(&P384_SELF_SIGNED).unwrap()
+            else {
+                panic!("fixture is ECDSA-P384");
+            };
+            let pin = PinnedPubkeyOwned::ecdsa_p384(pubkey.try_into().unwrap());
+            let strategy = SafeStrategy::<_, DerCert>::new(PinOrSelfSigned::pinned(pin));
+            let chain = || CertChainView {
+                certs: &[&P384_SELF_SIGNED],
+            };
+
+            let mut slot = None;
+            let built_in =
+                VerifyStrategy::<RustCrypto>::verify_chain(&strategy, chain(), &mut slot);
+            assert!(built_in.is_ok());
+            let mut slot = None;
+            let without = VerifyStrategy::<WithoutP384<RustCrypto>>::verify_chain(
+                &strategy,
+                chain(),
+                &mut slot,
+            );
+            assert!(without.is_err());
+        }
     }
 
     #[test]

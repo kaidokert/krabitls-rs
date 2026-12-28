@@ -219,6 +219,7 @@ impl<S: DtlsSuite> DtlsClient<S> {
             None,
             None,
             client_cid,
+            B::OFFERS_ECDSA_P384,
             &mut ch1,
         )
         .map_err(|_| DtlsClientError::BufferTooSmall)?;
@@ -278,6 +279,7 @@ impl<S: DtlsSuite> DtlsClient<S> {
                         None,
                         Some(&cb[..n]),
                         client_cid,
+                        B::OFFERS_ECDSA_P384,
                         &mut ch2,
                     )
                     .map_err(|_| DtlsClientError::BufferTooSmall)?;

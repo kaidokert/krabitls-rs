@@ -353,6 +353,10 @@ pub(crate) struct ClientHelloOptions<'a> {
     pub alpn: Option<&'a [&'a [u8]]>,
     /// Suite list to advertise. See [`SuiteList`].
     pub suites: SuiteList,
+    /// Leave `ecdsa_secp384r1_sha384` out of `signature_algorithms`, for a
+    /// verify backend that does not do P-384. Ignored without
+    /// `feature = "ecdsa"`, where it is never offered.
+    pub omit_ecdsa_p384: bool,
     /// ML-KEM-768 encapsulation key for the `X25519MLKEM768` key_share. Set by
     /// the connection layer once it has generated the ephemeral KEM keypair;
     /// the writer prepends it to the X25519 public key. `None` is a bug under
@@ -493,6 +497,18 @@ pub(crate) const fn client_hello_len_with(opts: &ClientHelloOptions<'_>) -> usiz
         None => None,
         Some(h) => Some(h.len()),
     };
+    ch_total_len_fixed_schemes(opts, sni_host_len) - 2 * omitted_sig_schemes(opts) as usize
+}
+
+/// Signature schemes of the compile-time list that `opts` leaves out.
+const fn omitted_sig_schemes(opts: &ClientHelloOptions<'_>) -> u16 {
+    (cfg!(feature = "ecdsa") && opts.omit_ecdsa_p384) as u16
+}
+
+const fn ch_total_len_fixed_schemes(
+    opts: &ClientHelloOptions<'_>,
+    sni_host_len: Option<usize>,
+) -> usize {
     ch_total_len(
         opts.suites,
         sni_host_len,
@@ -613,14 +629,16 @@ pub(crate) fn write_client_hello_with<W: Write>(
     let has_session_id = opts.session_id.is_some();
     let alpn_total = alpn_ext_total(opts.alpn);
     let n_suites = ch_n_suites(opts.suites);
-    let extensions_total = ch_extensions_total(sni_host_len, has_rsl, alpn_total);
+    let sig_schemes = SIG_SCHEME_COUNT - omitted_sig_schemes(opts);
+    let omitted = 2 * omitted_sig_schemes(opts) as usize;
+    let extensions_total = ch_extensions_total(sni_host_len, has_rsl, alpn_total) - omitted;
     let body_len = ch_body_len(
         opts.suites,
         sni_host_len,
         has_rsl,
         has_session_id,
         alpn_total,
-    );
+    ) - omitted;
     let hs_len = 4 + body_len;
 
     // ChaCha appears in the wire output iff the feature was compiled in
@@ -679,12 +697,14 @@ pub(crate) fn write_client_hello_with<W: Write>(
     out.write_u16(NAMED_GROUP_SECP256R1)?;
 
     out.write_u16(EXT_SIGNATURE_ALGORITHMS)?;
-    out.write_u16(2 + 2 * SIG_SCHEME_COUNT)?; // ext_data: list_len field (2) + schemes
-    out.write_u16(2 * SIG_SCHEME_COUNT)?; // supported_signature_algorithms list_len
+    out.write_u16(2 + 2 * sig_schemes)?; // ext_data: list_len field (2) + schemes
+    out.write_u16(2 * sig_schemes)?; // supported_signature_algorithms list_len
     out.write_u16(SIG_SCHEME_ED25519)?;
     if cfg!(feature = "ecdsa") {
         out.write_u16(SIG_SCHEME_ECDSA_P256)?;
-        out.write_u16(SIG_SCHEME_ECDSA_P384)?;
+        if !opts.omit_ecdsa_p384 {
+            out.write_u16(SIG_SCHEME_ECDSA_P384)?;
+        }
     }
     if cfg!(feature = "rsa") {
         out.write_u16(SIG_SCHEME_RSA_PSS_RSAE_SHA256)?;

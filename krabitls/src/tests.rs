@@ -14,6 +14,8 @@ use crate::newtype::tests::AeadKey32;
 use crate::newtype::{AeadIv, Secret, TranscriptDigest, ZeroBuf};
 use crate::server_flight::tests::extract_cert_der;
 use crate::server_flight::{FlightError, extract_chain};
+#[cfg(all(feature = "ecdsa", not(feature = "mlkem")))]
+use crate::traits::verify_provider::{MaybeEcdsaBackend, WithoutP384};
 use crate::traits::{CertView, HkdfSha256};
 use embedded_io::SliceWriteError;
 
@@ -26,6 +28,7 @@ impl ClientHelloOptions<'_> {
             session_id: None,
             alpn: None,
             suites: SuiteList::Default,
+            omit_ecdsa_p384: false,
             #[cfg(feature = "mlkem")]
             mlkem_ek: None,
             #[cfg(all(feature = "p256-kx", feature = "x25519-kx"))]
@@ -317,6 +320,7 @@ fn client_hello_len_with_agrees_with_legacy_for_default_opts() {
             session_id: None,
             alpn: None,
             suites: SuiteList::Default,
+            omit_ecdsa_p384: false,
             #[cfg(feature = "mlkem")]
             mlkem_ek: None,
             #[cfg(all(feature = "p256-kx", feature = "x25519-kx"))]
@@ -374,12 +378,11 @@ fn writer_emits_exactly_client_hello_len_with_bytes() {
 #[cfg(all(feature = "mldsa", not(feature = "mlkem")))]
 #[test]
 fn client_hello_advertises_mldsa_schemes() {
-    let random = [0x11u8; 32];
-    let x25519 = [0x22u8; 32];
     let opts = ClientHelloOptions::legacy();
     let mut buf = [0u8; 512];
     let mut cursor: &mut [u8] = &mut buf;
-    let n = write_client_hello_with(&mut cursor, &random, &x25519, &opts).unwrap();
+    let n =
+        write_client_hello_with(&mut cursor, &FIXTURE_RANDOM, &FIXTURE_PRIMARY_PUB, &opts).unwrap();
     let ch = &buf[..n];
 
     // The exact `supported_signature_algorithms` list in writer order:
@@ -410,6 +413,60 @@ fn client_hello_advertises_mldsa_schemes() {
         1,
         "ClientHello must advertise exactly the expected signature_algorithms list"
     );
+}
+
+/// The `signature_algorithms` list of a ClientHello body: the one extension
+/// 0x000d whose two lengths agree and whose list starts with Ed25519.
+#[cfg(all(feature = "ecdsa", any(feature = "dtls", not(feature = "mlkem"))))]
+pub(crate) fn offered_sig_schemes(client_hello: &[u8]) -> &[u8] {
+    client_hello
+        .windows(8)
+        .enumerate()
+        .find_map(|(at, w)| {
+            let ext_len = usize::from(u16::from_be_bytes([w[2], w[3]]));
+            let list_len = usize::from(u16::from_be_bytes([w[4], w[5]]));
+            let found = w[..2] == [0x00, 0x0d]
+                && ext_len == list_len + 2
+                && w[6..] == SIG_SCHEME_ED25519.to_be_bytes();
+            found.then(|| client_hello.get(at + 6..at + 6 + list_len))?
+        })
+        .expect("signature_algorithms extension")
+}
+
+#[cfg(all(feature = "ecdsa", any(feature = "dtls", not(feature = "mlkem"))))]
+pub(crate) fn offers(schemes: &[u8], scheme: u16) -> bool {
+    schemes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .any(|s| *s == scheme.to_be_bytes())
+}
+
+/// A backend without P-384 leaves its scheme out, and the message is the
+/// two octets shorter that `client_hello_len_with` says.
+#[cfg(all(feature = "ecdsa", not(feature = "mlkem")))]
+#[test]
+fn client_hello_omits_p384_for_a_backend_without_it() {
+    const { assert!(<RustCrypto as MaybeEcdsaBackend>::OFFERS_ECDSA_P384) };
+    const { assert!(!<WithoutP384<RustCrypto> as MaybeEcdsaBackend>::OFFERS_ECDSA_P384) };
+
+    let write = |omit_ecdsa_p384| {
+        let opts = ClientHelloOptions {
+            omit_ecdsa_p384,
+            ..ClientHelloOptions::legacy()
+        };
+        let mut buf = [0u8; 512];
+        let mut cursor: &mut [u8] = &mut buf;
+        let n = write_client_hello_with(&mut cursor, &FIXTURE_RANDOM, &FIXTURE_PRIMARY_PUB, &opts)
+            .unwrap();
+        assert_eq!(n, client_hello_len_with(&opts));
+        let schemes = offered_sig_schemes(&buf[..n]);
+        assert!(offers(schemes, SIG_SCHEME_ECDSA_P256));
+        (n, offers(schemes, SIG_SCHEME_ECDSA_P384))
+    };
+    let (with, offered) = write(false);
+    assert!(offered);
+    assert_eq!(write(true), (with - 2, false));
 }
 
 /// End-to-end against real openssl-produced ML-DSA certificates: the active
@@ -2648,6 +2705,7 @@ mod mlkem_keyshare {
             session_id: None,
             alpn: None,
             suites: SuiteList::Default,
+            omit_ecdsa_p384: false,
             mlkem_ek: Some(&ek),
             #[cfg(all(feature = "p256-kx", feature = "x25519-kx"))]
             p256_pub: Some(&FIXTURE_P256_PUB),
@@ -2691,6 +2749,7 @@ mod mlkem_keyshare {
             session_id: None,
             alpn: None,
             suites: SuiteList::Default,
+            omit_ecdsa_p384: false,
             mlkem_ek: Some(&ek),
             #[cfg(all(feature = "p256-kx", feature = "x25519-kx"))]
             p256_pub: Some(&FIXTURE_P256_PUB),
