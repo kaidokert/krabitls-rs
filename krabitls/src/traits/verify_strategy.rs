@@ -778,11 +778,12 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "ecdsa", feature = "cert-der"))]
+    #[cfg(feature = "ecdsa")]
     mod ecdsa_links {
-        use super::super::verify_link;
+        use super::super::{LinkErr, verify_link};
         use crate::backends::{DerCert, RustCrypto};
         use crate::traits::CertParser;
+        use crate::traits::verify_provider::WithoutP384;
 
         const P384_SELF_SIGNED: [u8; 494] = crate::hex_decode(include_str!(
             "../../../testdata/certs_ecdsa/p384_self_signed.hex"
@@ -794,6 +795,11 @@ mod tests {
             // SPKI parse + the conventional P-384 ↔ SHA-384 outer-sig pairing.
             let leaf = DerCert::parse(&P384_SELF_SIGNED).expect("parse P-384 self-signed leaf");
             assert!(verify_link::<RustCrypto>(&leaf, &leaf).is_ok());
+            // A backend without P-384 still parses the cert and refuses the link.
+            assert!(matches!(
+                verify_link::<WithoutP384<RustCrypto>>(&leaf, &leaf),
+                Err(LinkErr::LinkSignatureInvalid)
+            ));
         }
 
         // An ECDSA leaf whose outer signature is RSA (real chains put ECDSA

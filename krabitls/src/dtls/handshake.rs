@@ -16,6 +16,7 @@ use crate::consts::{SIG_SCHEME_ECDSA_P256, SIG_SCHEME_ECDSA_P384};
 use crate::dtls::client::{MAX_CID_LEN, MAX_DATAGRAM};
 use crate::dtls::framing::{DTLS_1_2_LEGACY_VERSION, DTLS_1_3_VERSION};
 use crate::dtls::record::TAG_LEN;
+use crate::traits::verify_provider::VerifierBackend;
 
 const EXT_SUPPORTED_GROUPS: u16 = 10;
 const EXT_SIGNATURE_ALGORITHMS: u16 = 13;
@@ -92,6 +93,44 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// The signature schemes the verify backend decides on; the rest follow the
+/// Cargo features.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SigOffer {
+    pub ed25519: bool,
+    #[cfg(feature = "ecdsa")]
+    pub ecdsa_p384: bool,
+}
+
+impl SigOffer {
+    #[cfg(test)]
+    pub(crate) const ALL: Self = Self {
+        ed25519: true,
+        #[cfg(feature = "ecdsa")]
+        ecdsa_p384: true,
+    };
+
+    /// Whether backend `B` leaves this writer a scheme to offer. It writes no
+    /// ML-DSA scheme, so that feature does not count.
+    pub(crate) const fn has_scheme<B: VerifierBackend>() -> bool {
+        B::OFFERS_ED25519 || cfg!(any(feature = "ecdsa", feature = "rsa"))
+    }
+
+    pub(crate) const fn of<B: VerifierBackend>() -> Self {
+        const {
+            assert!(
+                Self::has_scheme::<B>(),
+                "the verify backend supports none of the DTLS signature schemes in this build"
+            )
+        };
+        Self {
+            ed25519: B::OFFERS_ED25519,
+            #[cfg(feature = "ecdsa")]
+            ecdsa_p384: B::OFFERS_ECDSA_P384,
+        }
+    }
+}
+
 /// Write a DTLS 1.3 ClientHello *handshake-message body* (the bytes after the
 /// handshake header) into `out`. `cookie` carries the HRR cookie on the second
 /// flight (`None` on the first). Returns the body length.
@@ -100,6 +139,7 @@ impl<'a> Cursor<'a> {
 /// cipher_suites compression extensions` (RFC 9147 §5.3 keeps DTLS 1.2's
 /// `legacy_cookie` field, always empty in 1.3; the real cookie rides the
 /// cookie extension).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_client_hello(
     random: &[u8; 32],
     x25519_pub: &[u8; 32],
@@ -107,6 +147,7 @@ pub(crate) fn write_client_hello(
     session_id: Option<&[u8; LEGACY_SESSION_ID_LEN]>,
     cookie: Option<&[u8]>,
     client_cid: Option<&[u8]>,
+    offer: SigOffer,
     out: &mut [u8],
 ) -> Result<usize, ClientHelloError> {
     let mut c = Cursor::new(out);
@@ -149,17 +190,22 @@ pub(crate) fn write_client_hello(
     c.u16(2);
     c.u16(RECORD_SIZE_LIMIT);
 
-    // signature_algorithms: Ed25519, plus ECDSA and RSA-PSS when built with
-    // those verify backends, so the server may present any of those leaf types.
+    // signature_algorithms: Ed25519 and ECDSA P-384 when the verify backend
+    // verifies them, ECDSA P-256 and RSA-PSS with their features, so the server
+    // may present any of those leaf types.
     c.u16(EXT_SIGNATURE_ALGORITHMS);
     let sa_ext_len_at = c.reserve_u16();
     let sa_list_len_at = c.reserve_u16();
     let sa_start = c.pos;
-    c.u16(SIG_SCHEME_ED25519);
+    if offer.ed25519 {
+        c.u16(SIG_SCHEME_ED25519);
+    }
     #[cfg(feature = "ecdsa")]
     {
         c.u16(SIG_SCHEME_ECDSA_P256);
-        c.u16(SIG_SCHEME_ECDSA_P384);
+        if offer.ecdsa_p384 {
+            c.u16(SIG_SCHEME_ECDSA_P384);
+        }
     }
     #[cfg(feature = "rsa")]
     c.u16(SIG_SCHEME_RSA_PSS_RSAE_SHA256);
@@ -357,8 +403,16 @@ fn read_u16(b: &[u8], at: usize) -> Result<u16, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(feature = "ecdsa", not(feature = "rsa")))]
+    use crate::backends::RustCrypto;
     use crate::consts::CIPHER_AES_128_GCM_SHA256;
     use crate::dtls::framing::{HS_HEADER_LEN, HandshakeHeader, PlaintextRecord};
+    #[cfg(any(feature = "ecdsa", feature = "rsa"))]
+    use crate::tests::{SigSchemes, offered_sig_schemes};
+    #[cfg(any(feature = "ecdsa", not(feature = "rsa")))]
+    use crate::traits::verify_provider::WithoutEd25519;
+    #[cfg(feature = "ecdsa")]
+    use crate::traits::verify_provider::WithoutP384;
 
     #[test]
     fn client_hello_body_is_well_formed() {
@@ -372,6 +426,7 @@ mod tests {
             None,
             None,
             None,
+            SigOffer::ALL,
             &mut body,
         )
         .unwrap();
@@ -394,6 +449,80 @@ mod tests {
         );
     }
 
+    #[cfg(any(feature = "ecdsa", feature = "rsa"))]
+    fn sig_schemes_with(offer: SigOffer) -> (usize, SigSchemes) {
+        let mut body = [0u8; 256];
+        let n = write_client_hello(
+            &[0x11; 32],
+            &[0x22; 32],
+            CIPHER_AES_128_GCM_SHA256,
+            None,
+            None,
+            None,
+            offer,
+            &mut body,
+        )
+        .unwrap();
+        (n, offered_sig_schemes(&body[..n]))
+    }
+
+    #[cfg(any(feature = "ecdsa", feature = "rsa"))]
+    #[test]
+    fn client_hello_offers_ed25519_only_when_asked() {
+        let (len, all) = sig_schemes_with(SigOffer::ALL);
+        assert_eq!(all[0], SIG_SCHEME_ED25519);
+        let mut offer = SigOffer::ALL;
+        offer.ed25519 = false;
+        let (without_len, without) = sig_schemes_with(offer);
+        assert_eq!(without_len, len - 2);
+        assert_eq!(without, all[1..]);
+    }
+
+    #[cfg(feature = "ecdsa")]
+    #[test]
+    fn client_hello_offers_only_p256_of_the_three_for_a_p256_only_backend() {
+        type Both = WithoutP384<WithoutEd25519<RustCrypto>>;
+        const { assert!(SigOffer::has_scheme::<Both>()) };
+
+        let (len, all) = sig_schemes_with(SigOffer::ALL);
+        let (p256_len, p256) = sig_schemes_with(SigOffer::of::<Both>());
+        assert_eq!(p256_len, len - 4);
+        assert_eq!(p256[0], SIG_SCHEME_ECDSA_P256);
+        assert_eq!(p256[1..], all[3..]);
+        assert_eq!(
+            sig_schemes_with(SigOffer::of::<WithoutEd25519<WithoutP384<RustCrypto>>>()).1,
+            p256
+        );
+    }
+
+    #[cfg(not(any(feature = "ecdsa", feature = "rsa")))]
+    #[test]
+    fn a_backend_without_ed25519_leaves_no_dtls_scheme() {
+        const { assert!(SigOffer::has_scheme::<RustCrypto>()) };
+        const { assert!(!SigOffer::has_scheme::<WithoutEd25519<RustCrypto>>()) };
+    }
+
+    #[cfg(feature = "ecdsa")]
+    #[test]
+    fn client_hello_offers_p384_only_when_asked() {
+        let (len, all) = sig_schemes_with(SigOffer::ALL);
+        assert_eq!(
+            all[..3],
+            [
+                SIG_SCHEME_ED25519,
+                SIG_SCHEME_ECDSA_P256,
+                SIG_SCHEME_ECDSA_P384
+            ]
+        );
+        let (without_len, without) = sig_schemes_with(SigOffer {
+            ecdsa_p384: false,
+            ..SigOffer::ALL
+        });
+        assert_eq!(without_len, len - 2);
+        assert_eq!(without[..2], all[..2]);
+        assert_eq!(without[2..], all[3..]);
+    }
+
     #[test]
     fn over_long_cid_is_rejected_not_truncated() {
         let random = [0x11u8; 32];
@@ -407,6 +536,7 @@ mod tests {
             None,
             None,
             Some(&cid),
+            SigOffer::ALL,
             &mut body,
         );
         assert_eq!(err, Err(ClientHelloError::CidTooLong));
@@ -424,6 +554,7 @@ mod tests {
             None,
             None,
             None,
+            SigOffer::ALL,
             &mut body,
         )
         .unwrap();
@@ -469,6 +600,7 @@ mod tests {
             None,
             None,
             None,
+            SigOffer::ALL,
             &mut a,
         )
         .unwrap();
@@ -479,6 +611,7 @@ mod tests {
             None,
             Some(&cookie),
             None,
+            SigOffer::ALL,
             &mut b,
         )
         .unwrap();
@@ -600,6 +733,7 @@ mod tests {
             None,
             cookie,
             None,
+            SigOffer::ALL,
             &mut body,
         )
         .unwrap();
@@ -767,6 +901,7 @@ mod tests {
             None,
             None,
             None,
+            SigOffer::ALL,
             &mut ch1,
         )
         .unwrap();
@@ -785,6 +920,7 @@ mod tests {
             None,
             Some(&cookie),
             None,
+            SigOffer::ALL,
             &mut ch2,
         )
         .unwrap();
@@ -861,6 +997,7 @@ mod tests {
             None,
             None,
             None,
+            SigOffer::ALL,
             &mut ch1,
         )
         .unwrap();
@@ -878,6 +1015,7 @@ mod tests {
             None,
             Some(&cookie),
             None,
+            SigOffer::ALL,
             &mut ch2,
         )
         .unwrap();
@@ -985,6 +1123,7 @@ mod tests {
             None,
             None,
             None,
+            SigOffer::ALL,
             &mut ch1,
         )
         .unwrap();
@@ -1002,6 +1141,7 @@ mod tests {
             None,
             Some(&cookie),
             None,
+            SigOffer::ALL,
             &mut ch2,
         )
         .unwrap();

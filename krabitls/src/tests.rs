@@ -14,6 +14,13 @@ use crate::newtype::tests::AeadKey32;
 use crate::newtype::{AeadIv, Secret, TranscriptDigest, ZeroBuf};
 use crate::server_flight::tests::extract_cert_der;
 use crate::server_flight::{FlightError, extract_chain};
+#[cfg(all(feature = "ecdsa", not(feature = "mlkem")))]
+use crate::traits::verify_provider::{MaybeEcdsaBackend, WithoutP384};
+#[cfg(any(
+    not(feature = "mlkem"),
+    not(any(feature = "ecdsa", feature = "rsa", feature = "mldsa"))
+))]
+use crate::traits::verify_provider::{VerifierBackend, WithoutEd25519};
 use crate::traits::{CertView, HkdfSha256};
 use embedded_io::SliceWriteError;
 
@@ -26,6 +33,8 @@ impl ClientHelloOptions<'_> {
             session_id: None,
             alpn: None,
             suites: SuiteList::Default,
+            omit_ecdsa_p384: false,
+            omit_ed25519: false,
             #[cfg(feature = "mlkem")]
             mlkem_ek: None,
             #[cfg(all(feature = "p256-kx", feature = "x25519-kx"))]
@@ -317,6 +326,8 @@ fn client_hello_len_with_agrees_with_legacy_for_default_opts() {
             session_id: None,
             alpn: None,
             suites: SuiteList::Default,
+            omit_ecdsa_p384: false,
+            omit_ed25519: false,
             #[cfg(feature = "mlkem")]
             mlkem_ek: None,
             #[cfg(all(feature = "p256-kx", feature = "x25519-kx"))]
@@ -374,12 +385,11 @@ fn writer_emits_exactly_client_hello_len_with_bytes() {
 #[cfg(all(feature = "mldsa", not(feature = "mlkem")))]
 #[test]
 fn client_hello_advertises_mldsa_schemes() {
-    let random = [0x11u8; 32];
-    let x25519 = [0x22u8; 32];
     let opts = ClientHelloOptions::legacy();
     let mut buf = [0u8; 512];
     let mut cursor: &mut [u8] = &mut buf;
-    let n = write_client_hello_with(&mut cursor, &random, &x25519, &opts).unwrap();
+    let n =
+        write_client_hello_with(&mut cursor, &FIXTURE_RANDOM, &FIXTURE_PRIMARY_PUB, &opts).unwrap();
     let ch = &buf[..n];
 
     // The exact `supported_signature_algorithms` list in writer order:
@@ -410,6 +420,165 @@ fn client_hello_advertises_mldsa_schemes() {
         1,
         "ClientHello must advertise exactly the expected signature_algorithms list"
     );
+}
+
+#[cfg(any(
+    all(
+        any(feature = "ecdsa", feature = "rsa", feature = "mldsa"),
+        not(feature = "mlkem")
+    ),
+    all(feature = "dtls", any(feature = "ecdsa", feature = "rsa"))
+))]
+pub(crate) type SigSchemes = heapless::Vec<u16, 8>;
+
+/// The `signature_algorithms` list of a ClientHello body: the one extension
+/// 0x000d whose two lengths agree and whose list starts with a scheme this
+/// crate writes.
+#[cfg(any(
+    all(
+        any(feature = "ecdsa", feature = "rsa", feature = "mldsa"),
+        not(feature = "mlkem")
+    ),
+    all(feature = "dtls", any(feature = "ecdsa", feature = "rsa"))
+))]
+pub(crate) fn offered_sig_schemes(client_hello: &[u8]) -> SigSchemes {
+    const LEADING: [u16; 4] = [
+        SIG_SCHEME_ED25519,
+        SIG_SCHEME_ECDSA_P256,
+        SIG_SCHEME_RSA_PSS_RSAE_SHA256,
+        SIG_SCHEME_MLDSA44,
+    ];
+    client_hello
+        .windows(8)
+        .enumerate()
+        .find_map(|(at, w)| {
+            let ext_len = usize::from(u16::from_be_bytes([w[2], w[3]]));
+            let list_len = usize::from(u16::from_be_bytes([w[4], w[5]]));
+            let found = w[..2] == [0x00, 0x0d]
+                && ext_len == list_len + 2
+                && LEADING.contains(&u16::from_be_bytes([w[6], w[7]]));
+            found.then(|| client_hello.get(at + 6..at + 6 + list_len))?
+        })
+        .expect("signature_algorithms extension")
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|s| u16::from_be_bytes(*s))
+        .collect()
+}
+
+#[cfg(all(
+    any(feature = "ecdsa", feature = "rsa", feature = "mldsa"),
+    not(feature = "mlkem")
+))]
+fn tls_sig_schemes(opts: &ClientHelloOptions<'_>) -> (usize, SigSchemes) {
+    let mut buf = [0u8; 512];
+    let mut cursor: &mut [u8] = &mut buf;
+    let n =
+        write_client_hello_with(&mut cursor, &FIXTURE_RANDOM, &FIXTURE_PRIMARY_PUB, opts).unwrap();
+    assert_eq!(n, client_hello_len_with(opts));
+    assert_client_hello_lengths(&buf[..n]);
+    (n, offered_sig_schemes(&buf[..n]))
+}
+
+/// The record, handshake and extensions-block lengths of a ClientHello
+/// record each cover exactly the bytes that follow them.
+#[cfg(all(
+    any(feature = "ecdsa", feature = "rsa", feature = "mldsa"),
+    not(feature = "mlkem")
+))]
+fn assert_client_hello_lengths(record: &[u8]) {
+    let u16_at = |at: usize| usize::from(u16::from_be_bytes([record[at], record[at + 1]]));
+    assert_eq!(record[0], 0x16, "handshake record");
+    assert_eq!(u16_at(3), record.len() - 5, "record length");
+    assert_eq!(record[5], 0x01, "ClientHello");
+    let handshake_len = usize::from(record[6]) << 16 | u16_at(7);
+    assert_eq!(handshake_len, record.len() - 9, "handshake length");
+    // legacy_version and random, then three variable-length vectors.
+    let mut at = 9 + 2 + 32;
+    at += 1 + usize::from(record[at]);
+    at += 2 + u16_at(at);
+    at += 1 + usize::from(record[at]);
+    assert_eq!(u16_at(at), record.len() - at - 2, "extensions length");
+}
+
+/// A backend without P-384 leaves its scheme out, and the message is two
+/// octets shorter, matching `client_hello_len_with`.
+#[cfg(all(feature = "ecdsa", not(feature = "mlkem")))]
+#[test]
+fn client_hello_omits_p384_for_a_backend_without_it() {
+    const { assert!(<RustCrypto as MaybeEcdsaBackend>::OFFERS_ECDSA_P384) };
+    const { assert!(!<WithoutP384<RustCrypto> as MaybeEcdsaBackend>::OFFERS_ECDSA_P384) };
+
+    let (len, all) = tls_sig_schemes(&ClientHelloOptions::legacy());
+    assert_eq!(
+        all[..3],
+        [
+            SIG_SCHEME_ED25519,
+            SIG_SCHEME_ECDSA_P256,
+            SIG_SCHEME_ECDSA_P384
+        ]
+    );
+    let (without_len, without) = tls_sig_schemes(&ClientHelloOptions {
+        omit_ecdsa_p384: true,
+        ..ClientHelloOptions::legacy()
+    });
+    assert_eq!(without_len, len - 2);
+    assert_eq!(without[..2], all[..2]);
+    assert_eq!(without[2..], all[3..]);
+}
+
+/// A backend without Ed25519 leaves its scheme out, and the message is two
+/// octets shorter, matching `client_hello_len_with`.
+#[cfg(all(
+    any(feature = "ecdsa", feature = "rsa", feature = "mldsa"),
+    not(feature = "mlkem")
+))]
+#[test]
+fn client_hello_omits_ed25519_for_a_backend_without_it() {
+    const { assert!(<RustCrypto as VerifierBackend>::OFFERS_ED25519) };
+    const { assert!(!<WithoutEd25519<RustCrypto> as VerifierBackend>::OFFERS_ED25519) };
+    const { assert!(<WithoutEd25519<RustCrypto> as VerifierBackend>::HAS_OFFERED_SCHEME) };
+
+    let (len, all) = tls_sig_schemes(&ClientHelloOptions::legacy());
+    assert_eq!(all[0], SIG_SCHEME_ED25519);
+    let (without_len, without) = tls_sig_schemes(&ClientHelloOptions {
+        omit_ed25519: true,
+        ..ClientHelloOptions::legacy()
+    });
+    assert_eq!(without_len, len - 2);
+    assert_eq!(without, all[1..]);
+}
+
+/// The two wrappers compose in either order into a backend that offers
+/// P-256 alone of Ed25519, P-256 and P-384.
+#[cfg(all(feature = "ecdsa", not(feature = "mlkem")))]
+#[test]
+fn client_hello_offers_only_p256_of_the_three_for_a_p256_only_backend() {
+    fn omitted<B: VerifierBackend>() -> ClientHelloOptions<'static> {
+        ClientHelloOptions {
+            omit_ed25519: !B::OFFERS_ED25519,
+            omit_ecdsa_p384: !B::OFFERS_ECDSA_P384,
+            ..ClientHelloOptions::legacy()
+        }
+    }
+
+    let (len, all) = tls_sig_schemes(&ClientHelloOptions::legacy());
+    let (p256_len, p256) = tls_sig_schemes(&omitted::<WithoutP384<WithoutEd25519<RustCrypto>>>());
+    assert_eq!(p256_len, len - 4);
+    assert_eq!(p256[0], SIG_SCHEME_ECDSA_P256);
+    assert_eq!(p256[1..], all[3..]);
+    assert_eq!(
+        tls_sig_schemes(&omitted::<WithoutEd25519<WithoutP384<RustCrypto>>>()).1,
+        p256
+    );
+}
+
+#[cfg(not(any(feature = "ecdsa", feature = "rsa", feature = "mldsa")))]
+#[test]
+fn a_backend_without_ed25519_leaves_no_scheme() {
+    const { assert!(<RustCrypto as VerifierBackend>::HAS_OFFERED_SCHEME) };
+    const { assert!(!<WithoutEd25519<RustCrypto> as VerifierBackend>::HAS_OFFERED_SCHEME) };
 }
 
 /// End-to-end against real openssl-produced ML-DSA certificates: the active
@@ -1250,10 +1419,13 @@ mod cipher_aes {
 
     use crate::server_flight::parse_server_flight;
 
-    use crate::traits::verify_strategy::PreparedVerifier;
+    use crate::backends::{PinOrSelfSigned, PinnedPubkeyOwned};
+    use crate::traits::verify_strategy::{
+        CertChainView, PreparedVerifier, SafeStrategy, VerifyStrategy,
+    };
 
     use crate::traits::verify_provider::{
-        Ed25519, SigVerifierProvider, VerifierBackend, VerifyProviderError,
+        Ed25519, SigVerifierProvider, VerifierBackend, VerifyProviderError, WithoutEd25519,
     };
     use crate::traits::{CertParseError, CertParser};
 
@@ -1389,6 +1561,37 @@ mod cipher_aes {
                 pubkey,
             )
         }
+    }
+
+    /// The link check and a pinned leaf both go to the backend's Ed25519
+    /// verifier, so a backend without one refuses the fixture certificate.
+    #[test]
+    fn a_backend_without_ed25519_refuses_an_ed25519_certificate() {
+        let mut buf = [0u8; 512];
+        let len = fixture_cert_der_copy(&mut buf);
+        let cert_der = &buf[..len];
+
+        assert!(verify_self_signed_cert::<DerCert, RustCrypto>(cert_der).is_ok());
+        assert_eq!(
+            verify_self_signed_cert::<DerCert, WithoutEd25519<RustCrypto>>(cert_der).unwrap_err(),
+            FlightError::CertSelfSignatureInvalid
+        );
+
+        let pin = PinnedPubkeyOwned::ed25519(FIXTURE_LEAF_ED25519_PUB);
+        let strategy = SafeStrategy::<_, DerCert>::new(PinOrSelfSigned::pinned(pin));
+        let certs = [cert_der];
+        let chain = || CertChainView { certs: &certs };
+        let mut slot = None;
+        assert!(VerifyStrategy::<RustCrypto>::verify_chain(&strategy, chain(), &mut slot).is_ok());
+        let mut slot = None;
+        assert!(
+            VerifyStrategy::<WithoutEd25519<RustCrypto>>::verify_chain(
+                &strategy,
+                chain(),
+                &mut slot
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2648,6 +2851,8 @@ mod mlkem_keyshare {
             session_id: None,
             alpn: None,
             suites: SuiteList::Default,
+            omit_ecdsa_p384: false,
+            omit_ed25519: false,
             mlkem_ek: Some(&ek),
             #[cfg(all(feature = "p256-kx", feature = "x25519-kx"))]
             p256_pub: Some(&FIXTURE_P256_PUB),
@@ -2691,6 +2896,8 @@ mod mlkem_keyshare {
             session_id: None,
             alpn: None,
             suites: SuiteList::Default,
+            omit_ecdsa_p384: false,
+            omit_ed25519: false,
             mlkem_ek: Some(&ek),
             #[cfg(all(feature = "p256-kx", feature = "x25519-kx"))]
             p256_pub: Some(&FIXTURE_P256_PUB),

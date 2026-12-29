@@ -27,8 +27,8 @@ use crate::consts::{CT_ACK, CT_APPLICATION_DATA, CT_HANDSHAKE, HS_FINISHED};
 use crate::dtls::ack::{MAX_ACK_BODY_LEN, MAX_ACK_RECORDS, write_ack_bitmap};
 use crate::dtls::framing::{HS_HEADER_LEN, HandshakeHeader, PlaintextRecord};
 use crate::dtls::handshake::{
-    CLIENT_HELLO_MSG_TYPE, ServerHelloKind, parse_ee_record_size_limit, parse_server_hello,
-    write_client_hello,
+    CLIENT_HELLO_MSG_TYPE, ServerHelloKind, SigOffer, parse_ee_record_size_limit,
+    parse_server_hello, write_client_hello,
 };
 use crate::dtls::keys::derive_handshake_keys;
 use crate::dtls::reassembly::Reassembler;
@@ -219,6 +219,7 @@ impl<S: DtlsSuite> DtlsClient<S> {
             None,
             None,
             client_cid,
+            SigOffer::of::<B>(),
             &mut ch1,
         )
         .map_err(|_| DtlsClientError::BufferTooSmall)?;
@@ -278,6 +279,7 @@ impl<S: DtlsSuite> DtlsClient<S> {
                         None,
                         Some(&cb[..n]),
                         client_cid,
+                        SigOffer::of::<B>(),
                         &mut ch2,
                     )
                     .map_err(|_| DtlsClientError::BufferTooSmall)?;

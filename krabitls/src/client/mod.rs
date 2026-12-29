@@ -73,7 +73,8 @@ pub use crate::traits::verify_strategy::MlDsaKeyMaterial;
 #[cfg(feature = "rsa")]
 pub use crate::traits::verify_strategy::RsaKeyMaterial;
 pub use crate::traits::{
-    AeadBackend, Ed25519, SigAlgo, SigVerifierProvider, VerifierBackend, VerifyProviderError,
+    AeadBackend, Ed25519, SigAlgo, SigVerifierProvider, Unsupported, VerifierBackend,
+    VerifyProviderError, WithoutEd25519,
 };
 // Key-exchange backend surface, symmetric with `AeadBackend`: the aggregate a
 // custom `ClientConfig::Kx` names, the per-group trait it wires, and the bundled
@@ -95,7 +96,7 @@ pub use crate::traits::MlDsa;
 #[cfg(feature = "rsa")]
 pub use crate::traits::Rsa;
 #[cfg(feature = "ecdsa")]
-pub use crate::traits::{EcdsaP256, EcdsaP384};
+pub use crate::traits::{EcdsaP256, EcdsaP384, WithoutP384};
 // Wire-signature material an external provider's `Verifier` impl consumes —
 // the `A::Sig` types it is handed. Read via `EcdsaDerSig::as_der` /
 // `MlDsaSig::as_bytes` / `RsaSig`'s public `scheme`/`bytes` fields.

@@ -45,7 +45,7 @@ mod carrier {
     pub(crate) type EcdsaP256Bn = cb::U256;
     #[cfg(feature = "ecdsa")]
     pub(crate) type EcdsaP384Bn = cb::U384;
-    #[cfg(feature = "ecdsa")]
+    #[cfg(any(feature = "ecdsa", feature = "p256-kx"))]
     pub(crate) type EcdsaP256CtBn = cb::Ct<cb::U256>;
     #[cfg(feature = "ecdsa")]
     pub(crate) type EcdsaP384CtBn = cb::Ct<cb::U384>;

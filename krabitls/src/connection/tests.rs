@@ -94,6 +94,8 @@ fn write_client_hello_with_aes_only_narrows_cipher_suites() {
         session_id: None,
         alpn: None,
         suites: crate::SuiteList::AesOnly,
+        omit_ecdsa_p384: false,
+        omit_ed25519: false,
     };
     let (written_aes, _) = conn_aes
         .write_client_hello_to_slice_with(&mut out_aes[..], &FIXTURE_X25519_PUB, &aes_opts)
@@ -148,6 +150,8 @@ mod aes_only {
             session_id: None,
             alpn: None,
             suites: crate::SuiteList::Default,
+            omit_ecdsa_p384: false,
+            omit_ed25519: false,
         }
     }
 
@@ -250,6 +254,8 @@ mod aes_only {
             session_id: None,
             alpn: None,
             suites: crate::SuiteList::Default,
+            omit_ecdsa_p384: false,
+            omit_ed25519: false,
         };
         let (written, _next) = conn
             .write_client_hello_to_slice_with(&mut out[..], &FIXTURE_X25519_PUB, &opts)

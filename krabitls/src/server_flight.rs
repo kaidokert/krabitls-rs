@@ -784,6 +784,33 @@ pub(crate) mod tests {
         )
     }
 
+    #[cfg(feature = "ecdsa")]
+    #[test]
+    fn cv_rejects_the_p384_scheme_on_a_p256_key() {
+        // The secp256r1 base point. Any point would do: the scheme is refused
+        // before the signature is read.
+        const P256_POINT: [u8; 65] = crate::hex_decode(
+            "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296\
+             4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+        );
+        let prepared: PreparedVerifier<crate::backends::RustCrypto> = PreparedVerifier::EcdsaP256(
+            crate::backends::ecdsa_verify::PreparedEcdsaP256(P256_POINT),
+        );
+        let mut body = [0u8; 12];
+        body[..2].copy_from_slice(&SIG_SCHEME_ECDSA_P384.to_be_bytes());
+        body[3] = 8;
+        assert!(matches!(
+            verify_certificate_verify_with_prepared(
+                &prepared,
+                &TranscriptDigest::new([0x5a; 32]),
+                &body
+            ),
+            Err(FlightError::UnexpectedSignatureScheme(
+                SIG_SCHEME_ECDSA_P384
+            ))
+        ));
+    }
+
     #[cfg(feature = "mldsa")]
     mod mldsa {
         use super::*;
