@@ -477,7 +477,29 @@ fn tls_sig_schemes(opts: &ClientHelloOptions<'_>) -> (usize, SigSchemes) {
     let n =
         write_client_hello_with(&mut cursor, &FIXTURE_RANDOM, &FIXTURE_PRIMARY_PUB, opts).unwrap();
     assert_eq!(n, client_hello_len_with(opts));
+    assert_client_hello_lengths(&buf[..n]);
     (n, offered_sig_schemes(&buf[..n]))
+}
+
+/// The record, handshake and extensions-block lengths of a ClientHello
+/// record each cover exactly the bytes that follow them.
+#[cfg(all(
+    any(feature = "ecdsa", feature = "rsa", feature = "mldsa"),
+    not(feature = "mlkem")
+))]
+fn assert_client_hello_lengths(record: &[u8]) {
+    let u16_at = |at: usize| usize::from(u16::from_be_bytes([record[at], record[at + 1]]));
+    assert_eq!(record[0], 0x16, "handshake record");
+    assert_eq!(u16_at(3), record.len() - 5, "record length");
+    assert_eq!(record[5], 0x01, "ClientHello");
+    let handshake_len = usize::from(record[6]) << 16 | u16_at(7);
+    assert_eq!(handshake_len, record.len() - 9, "handshake length");
+    // legacy_version and random, then three variable-length vectors.
+    let mut at = 9 + 2 + 32;
+    at += 1 + usize::from(record[at]);
+    at += 2 + u16_at(at);
+    at += 1 + usize::from(record[at]);
+    assert_eq!(u16_at(at), record.len() - at - 2, "extensions length");
 }
 
 /// A backend without P-384 leaves its scheme out, and the message is two

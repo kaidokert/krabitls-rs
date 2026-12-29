@@ -190,8 +190,9 @@ pub(crate) fn write_client_hello(
     c.u16(2);
     c.u16(RECORD_SIZE_LIMIT);
 
-    // signature_algorithms: Ed25519, plus ECDSA and RSA-PSS when built with
-    // those verify backends, so the server may present any of those leaf types.
+    // signature_algorithms: Ed25519 and ECDSA P-384 when the verify backend
+    // verifies them, ECDSA P-256 and RSA-PSS with their features, so the server
+    // may present any of those leaf types.
     c.u16(EXT_SIGNATURE_ALGORITHMS);
     let sa_ext_len_at = c.reserve_u16();
     let sa_list_len_at = c.reserve_u16();

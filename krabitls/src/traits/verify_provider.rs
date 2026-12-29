@@ -232,3 +232,93 @@ impl<T> VerifierBackend for T where
     T: SigVerifierProvider<Ed25519> + MaybeRsaBackend + MaybeEcdsaBackend + MaybeMlDsaBackend
 {
 }
+
+/// A TLS client whose verify backend leaves no signature scheme to offer does
+/// not build.
+///
+/// ```compile_fail
+/// use krabitls::backends::{DerCert, RustCrypto};
+/// use krabitls::client::{
+///     ClientConfig, ClientParams, ConfigSuitePolicy, DefaultConfig, DefaultScratch, NoClock,
+///     PinnedRoots, TlsStream,
+/// };
+/// use krabitls::client::WithoutEd25519;
+/// use krabitls_fixtures::{CannedTransport, SeededRng};
+///
+/// struct NoScheme;
+/// impl ClientConfig for NoScheme {
+///     type Hkdf = RustCrypto;
+///     type CertParser = DerCert;
+///     type Verifiers = WithoutEd25519<RustCrypto>;
+///     type Aead = RustCrypto;
+///     type Kx = RustCrypto;
+///     const SUITES: ConfigSuitePolicy = DefaultConfig::SUITES;
+/// }
+///
+/// let verify: PinnedRoots<DerCert, NoClock, 4> = PinnedRoots::new(&[]);
+/// let params = ClientParams::with_strategy("example.com", verify);
+/// let mut scratch = DefaultScratch::new();
+/// let _ = TlsStream::<_, NoScheme, _, 16384, 16645, 4096, 4>::connect(
+///     &params,
+///     &mut scratch,
+///     CannedTransport::<512>::new(&[]),
+///     &mut SeededRng::new(0),
+/// );
+/// ```
+#[cfg(all(
+    doctest,
+    not(any(feature = "ecdsa", feature = "rsa", feature = "mldsa"))
+))]
+pub struct TlsWithoutAScheme;
+
+/// A DTLS client whose verify backend leaves no signature scheme to offer
+/// does not build.
+///
+/// ```compile_fail
+/// use krabitls::backends::{DerCert, RustCrypto};
+/// use krabitls::client::{
+///     ClientConfig, ConfigSuitePolicy, DefaultConfig, NoClock, PinnedRoots, WithoutEd25519,
+/// };
+/// use krabitls::dtls::{DatagramTransport, DtlsStream};
+/// use krabitls_fixtures::SeededRng;
+///
+/// struct NoScheme;
+/// impl ClientConfig for NoScheme {
+///     type Hkdf = RustCrypto;
+///     type CertParser = DerCert;
+///     type Verifiers = WithoutEd25519<RustCrypto>;
+///     type Aead = RustCrypto;
+///     type Kx = RustCrypto;
+///     const SUITES: ConfigSuitePolicy = DefaultConfig::SUITES;
+/// }
+///
+/// struct Silent;
+/// impl DatagramTransport for Silent {
+///     type Error = ();
+///     fn send(&mut self, _: &[u8]) -> Result<(), ()> {
+///         Ok(())
+///     }
+///     fn recv(&mut self, _: &mut [u8]) -> Result<Option<usize>, ()> {
+///         Ok(None)
+///     }
+/// }
+///
+/// let verify: PinnedRoots<DerCert, NoClock, 4> = PinnedRoots::new(&[]);
+/// let (mut flight, mut reasm) = ([0u8; 4096], [0u8; 4096]);
+/// let _ = DtlsStream::<_, NoScheme>::connect::<_, _, 4>(
+///     Silent,
+///     &verify,
+///     None,
+///     None,
+///     &mut SeededRng::new(0),
+///     &[0; 32],
+///     &mut flight,
+///     &mut reasm,
+/// );
+/// ```
+#[cfg(all(
+    doctest,
+    feature = "dtls",
+    not(any(feature = "ecdsa", feature = "rsa"))
+))]
+pub struct DtlsWithoutAScheme;

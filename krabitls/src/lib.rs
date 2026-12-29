@@ -237,9 +237,10 @@ const SUPPORTED_GROUPS_COUNT: u16 =
     cfg!(feature = "x25519-kx") as u16 + cfg!(feature = "p256-kx") as u16;
 // ext header (4) + list_len (2) + 2 bytes per group.
 const EXT_SUPPORTED_GROUPS_TOTAL: u16 = 4 + 2 + 2 * SUPPORTED_GROUPS_COUNT;
-// Schemes advertised in signature_algorithms: ed25519 always, rsa_pss when
-// `rsa` is on, the three ML-DSA schemes when `mldsa` is on. Single source for
-// both the ext sizing and the writer below.
+// Schemes this build can advertise in signature_algorithms: ed25519, the two
+// ECDSA schemes with `ecdsa`, rsa_pss with `rsa`, the three ML-DSA schemes with
+// `mldsa`. The writer drops the ones `ClientHelloOptions` omits. Single source
+// for both the ext sizing and the writer below.
 const SIG_SCHEME_COUNT: u16 = 1
     + cfg!(feature = "rsa") as u16
     + 3 * cfg!(feature = "mldsa") as u16
