@@ -354,11 +354,11 @@ pub(crate) struct ClientHelloOptions<'a> {
     /// Suite list to advertise. See [`SuiteList`].
     pub suites: SuiteList,
     /// Leave `ecdsa_secp384r1_sha384` out of `signature_algorithms`, for a
-    /// verify backend that does not do P-384. Ignored without
+    /// verify backend that does not verify P-384. Ignored without
     /// `feature = "ecdsa"`, where it is never offered.
     pub omit_ecdsa_p384: bool,
     /// Leave `ed25519` out of `signature_algorithms`, for a verify backend
-    /// that does not do Ed25519. Another scheme must remain.
+    /// that does not verify Ed25519. Another scheme must remain.
     pub omit_ed25519: bool,
     /// ML-KEM-768 encapsulation key for the `X25519MLKEM768` key_share. Set by
     /// the connection layer once it has generated the ephemeral KEM keypair;

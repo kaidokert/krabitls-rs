@@ -480,8 +480,8 @@ fn tls_sig_schemes(opts: &ClientHelloOptions<'_>) -> (usize, SigSchemes) {
     (n, offered_sig_schemes(&buf[..n]))
 }
 
-/// A backend without P-384 leaves its scheme out, and the message is the
-/// two octets shorter that `client_hello_len_with` says.
+/// A backend without P-384 leaves its scheme out, and the message is two
+/// octets shorter, matching `client_hello_len_with`.
 #[cfg(all(feature = "ecdsa", not(feature = "mlkem")))]
 #[test]
 fn client_hello_omits_p384_for_a_backend_without_it() {
@@ -506,8 +506,8 @@ fn client_hello_omits_p384_for_a_backend_without_it() {
     assert_eq!(without[2..], all[3..]);
 }
 
-/// A backend without Ed25519 leaves its scheme out, and the message is the
-/// two octets shorter that `client_hello_len_with` says.
+/// A backend without Ed25519 leaves its scheme out, and the message is two
+/// octets shorter, matching `client_hello_len_with`.
 #[cfg(all(
     any(feature = "ecdsa", feature = "rsa", feature = "mldsa"),
     not(feature = "mlkem")
@@ -529,7 +529,7 @@ fn client_hello_omits_ed25519_for_a_backend_without_it() {
 }
 
 /// The two wrappers compose in either order into a backend that offers
-/// P-256 alone of the three schemes a backend decides on.
+/// P-256 alone of Ed25519, P-256 and P-384.
 #[cfg(all(feature = "ecdsa", not(feature = "mlkem")))]
 #[test]
 fn client_hello_offers_only_p256_of_the_three_for_a_p256_only_backend() {

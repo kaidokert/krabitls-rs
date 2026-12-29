@@ -787,8 +787,8 @@ pub(crate) mod tests {
     #[cfg(feature = "ecdsa")]
     #[test]
     fn cv_rejects_the_p384_scheme_on_a_p256_key() {
-        // The secp256r1 base point: any point does, the scheme is refused
-        // before the signature is looked at.
+        // The secp256r1 base point. Any point would do: the scheme is refused
+        // before the signature is read.
         const P256_POINT: [u8; 65] = crate::hex_decode(
             "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296\
              4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",

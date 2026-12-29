@@ -37,8 +37,8 @@ pub trait SigVerifierProvider<A: SigAlgo> {
     fn prepare(pubkey: A::Pubkey<'_>) -> Result<Self::Verifier, VerifyProviderError>;
 }
 
-/// The `Verifier` of a backend that does not do an algorithm. It has no
-/// values, so the code that would use one is not linked.
+/// The `Verifier` of a backend that does not verify an algorithm. It has no
+/// values, so no verification code is generated for it.
 #[derive(Debug, Clone, Copy)]
 pub enum Unsupported {}
 
@@ -126,9 +126,9 @@ impl<T> MaybeEcdsaBackend for T {}
 
 /// Backend `B` without Ed25519: every other algorithm is `B`'s, and an
 /// Ed25519 key is refused when its verifier is prepared. With the built-in
-/// backend this leaves the Ed25519 verifier out of the image.
+/// backend, the Ed25519 verifier is not instantiated.
 ///
-/// Other users of the same code keep their share: X25519 key exchange keeps
+/// Code shared with other features stays linked: X25519 key exchange keeps
 /// the Curve25519 field arithmetic, P-384 keeps SHA-512's compression
 /// function for SHA-384, and an Ed25519 client certificate keeps the signer.
 #[derive(Debug, Clone, Copy, Default)]
@@ -145,7 +145,8 @@ impl<B> SigVerifierProvider<Ed25519> for WithoutEd25519<B> {
 
 /// Backend `B` without ECDSA P-384: every other algorithm is `B`'s, and a
 /// P-384 key is refused when its verifier is prepared. With the built-in
-/// backend this leaves the 384-bit arithmetic out of the image.
+/// backend, the P-384 verifier and its 384-bit arithmetic are not
+/// instantiated.
 #[cfg(feature = "ecdsa")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WithoutP384<B>(PhantomData<fn() -> B>);
