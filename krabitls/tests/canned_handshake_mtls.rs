@@ -24,9 +24,10 @@
 ))]
 
 use krabitls::client::{
-    ClientParams, DefaultScratch, DefaultStream, Ed25519ClientAuth, RuntimeSuitePolicy,
+    ClientParams, ConnectError, ConnectionError, DefaultScratch, DefaultStream, Ed25519ClientAuth,
+    HandshakeError, RuntimeSuitePolicy, Transport,
 };
-use krabitls_fixtures::{CannedTransport, SeededRng};
+use krabitls_fixtures::{CannedError, CannedTransport, SeededRng};
 
 mod common;
 use common::parse_hex;
@@ -78,4 +79,74 @@ fn facade_completes_mtls_handshake_against_canned_fixtures() {
         expected_tx.as_slice(),
         "client mTLS second flight diverged from the captured reference",
     );
+}
+
+/// Delivers the first `first_read` bytes in one read and the rest in the next.
+struct SplitReads<'r> {
+    inner: CannedTransport<'r, 2048>,
+    first_read: usize,
+}
+
+impl Transport for SplitReads<'_> {
+    type Error = CannedError;
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, CannedError> {
+        let cap = match self.inner.rx_consumed() {
+            0 => self.first_read,
+            _ => buf.len(),
+        };
+        let len = cap.min(buf.len());
+        self.inner.read(&mut buf[..len])
+    }
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), CannedError> {
+        self.inner.write_all(buf)
+    }
+}
+
+/// Offset of the last TLS record in `records`.
+fn last_record_start(records: &[u8]) -> usize {
+    let mut at = 0;
+    loop {
+        let next = at + 5 + usize::from(u16::from_be_bytes([records[at + 3], records[at + 4]]));
+        if next == records.len() {
+            return at;
+        }
+        at = next;
+    }
+}
+
+/// A record the server sends right after its Finished, arriving in the same
+/// read, is still there for the first application read once the client flight
+/// has been built and sent.
+#[test]
+fn a_record_after_the_server_finished_survives_the_client_flight() {
+    let server_hello = parse_hex(SERVER_HELLO_HEX);
+    let server_flight = parse_hex(SERVER_FLIGHT_HEX);
+    let mut server_stream = server_hello.clone();
+    server_stream.extend_from_slice(&server_flight);
+    // A plaintext handshake record where only application_data may arrive.
+    server_stream.extend_from_slice(&[0x16, 0x03, 0x03, 0x00, 0x01, 0x00]);
+
+    let signer = Ed25519ClientAuth::from_seed(&CLIENT_SEED, CLIENT_LEAF_DER)
+        .expect("seed derives the fixture client key");
+    let params = ClientParams::self_signed("mtls-fixture.local")
+        .suite_policy(RuntimeSuitePolicy::Default)
+        .with_client_auth(&signer);
+    let mut scratch = DefaultScratch::new();
+    let mut rng = SeededRng::new(0);
+    // Everything up to the server Finished in the first read, so the Finished
+    // and the record after it arrive together in the second.
+    let transport = SplitReads {
+        inner: CannedTransport::<2048>::new(&server_stream),
+        first_read: server_hello.len() + last_record_start(&server_flight),
+    };
+
+    let mut tls = DefaultStream::connect(&params, &mut scratch, transport, &mut rng)
+        .expect("the mTLS handshake completes");
+    let mut buf = [0u8; 16];
+    assert!(matches!(
+        tls.read(&mut buf),
+        Err(ConnectError::Handshake(HandshakeError::Connection(
+            ConnectionError::UnknownContentType(0x16)
+        )))
+    ));
 }

@@ -418,11 +418,15 @@ impl<
             }
             #[cfg(feature = "cipher-aes")]
             EngineState::WaitFlightAes(_) => {
-                self.handle_flight_record(start, end, params, rng)?;
+                if self.handle_flight_record(start, end, params, rng)? {
+                    return Ok(());
+                }
             }
             #[cfg(feature = "chacha20")]
             EngineState::WaitFlightChaCha(_) => {
-                self.handle_flight_record(start, end, params, rng)?;
+                if self.handle_flight_record(start, end, params, rng)? {
+                    return Ok(());
+                }
             }
             #[cfg(feature = "cipher-aes")]
             EngineState::AppAes(_) => {
@@ -493,14 +497,15 @@ impl<
     }
 
     /// In-place feed of a flight record. On `FlightStep::Ready`, drives
-    /// the strategy → identity → finalize → finish transition.
+    /// the strategy → identity → finalize → finish transition and returns
+    /// `true`: the record is then already consumed.
     fn handle_flight_record<V, A, R>(
         &mut self,
         start: usize,
         end: usize,
         params: &ClientParams<'_, V, A>,
         rng: &mut R,
-    ) -> Result<(), HandshakeError>
+    ) -> Result<bool, HandshakeError>
     where
         V: VerifyStrategy<C::Verifiers>,
         A: ClientAuthSign<R>,
@@ -539,10 +544,16 @@ impl<
         }
         .map_err(HandshakeError::Connection)?;
 
-        if matches!(step, FlightStep::Ready) {
-            self.finalize_and_finish(params, rng)?;
+        if !matches!(step, FlightStep::Ready) {
+            return Ok(false);
         }
-        Ok(())
+        // The client flight is built in `recv_record`, and records the server
+        // sent after its Finished may already follow `end` there. Consume this
+        // record and move them to the front, so the flight is built behind them.
+        self.recv.next_record = end;
+        self.compact_recv();
+        self.finalize_and_finish(params, rng)?;
+        Ok(true)
     }
 
     /// Consume `WaitFlight*` → strategy + identity → finalize → finish,
@@ -666,11 +677,12 @@ impl<
             }
         };
 
-        // The client-auth flight plaintext is built into the idle `recv_record`
-        // buffer (the server flight already lives in the reassembler), avoiding
-        // a ~1.6 KB stack frame. `recv_record` and `send_record` are disjoint
-        // `scratch` fields, so the borrows don't conflict.
+        // The client-auth flight plaintext is built into the free tail of
+        // `recv_record` (the server flight already lives in the reassembler),
+        // avoiding a ~1.6 KB stack frame. `recv_record` and `send_record` are
+        // disjoint `scratch` fields, so the borrows don't conflict.
         let peer_limit = self.peer_recv_limit.get();
+        let buffered = self.recv.filled;
         let cf_len = match done {
             #[cfg(feature = "cipher-aes")]
             FlightDone::Aes(d) => {
@@ -681,7 +693,7 @@ impl<
                         sig_algs,
                         rng,
                         peer_limit,
-                        &mut self.scratch.recv_record,
+                        &mut self.scratch.recv_record[buffered..],
                         &mut self.scratch.send_record,
                     ),
                     None => d.finish_handshake(&mut self.scratch.send_record),
@@ -700,7 +712,7 @@ impl<
                         sig_algs,
                         rng,
                         peer_limit,
-                        &mut self.scratch.recv_record,
+                        &mut self.scratch.recv_record[buffered..],
                         &mut self.scratch.send_record,
                     ),
                     None => d.finish_handshake(&mut self.scratch.send_record),
