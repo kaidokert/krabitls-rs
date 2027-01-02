@@ -239,7 +239,8 @@ where
     }
 
     /// Non-blocking counterpart to [`read`](Self::read). `Ok(Some(n))` = `n`
-    /// plaintext bytes (`Some(0)` ⇒ the peer sent `close_notify`); `Ok(None)`
+    /// plaintext bytes (`Some(0)` ⇒ the peer sent `close_notify`, or this side
+    /// closed; after a fatal error, [`ConnectError::Closed`]); `Ok(None)`
     /// = no application data is ready yet — service the transport (which pumps
     /// the underlying network stack) and call again.
     ///
@@ -814,5 +815,33 @@ mod tests {
         ));
         assert!(matches!(tls.read(&mut buf), Err(ConnectError::Closed)));
         assert!(matches!(tls.try_read(&mut buf), Err(ConnectError::Closed)));
+    }
+
+    /// A record header longer than any record the stream accepts closes the
+    /// connection, so a retried read does not parse it again.
+    #[test]
+    fn read_after_an_oversized_record_header_is_closed() {
+        let injected = [CT_APPLICATION_DATA, 0x03, 0x03, 0xff, 0xff];
+        let mut scratch = DefaultScratch::new();
+        let engine = TlsEngine::new(
+            &mut scratch,
+            EngineState::<DefaultConfig>::AppAes(app_conn(0x42, 0x43)),
+            RecordSizeLimit::from_clamped(16384),
+            RecordSizeLimit::from_clamped(16384),
+        );
+        let mut tls: Stream<'_> = TlsStream {
+            engine,
+            transport: MockIo::new(&injected),
+            _v: core::marker::PhantomData,
+        };
+
+        let mut buf = [0u8; 16];
+        assert!(matches!(
+            tls.read(&mut buf),
+            Err(ConnectError::Handshake(
+                HandshakeError::RecordTooLarge { .. }
+            ))
+        ));
+        assert!(matches!(tls.read(&mut buf), Err(ConnectError::Closed)));
     }
 }

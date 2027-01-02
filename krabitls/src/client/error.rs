@@ -25,7 +25,8 @@ pub enum ConnectError<E> {
     /// without a `close_notify` alert.
     UnexpectedEof,
 
-    /// Engine closed (initiated or peer `close_notify`).
+    /// The connection is closed: by this side, by the peer's `close_notify`,
+    /// or by an earlier fatal error, which the call that hit it returned.
     Closed,
 
     /// TLS protocol-level failure. Always fatal for this connection.

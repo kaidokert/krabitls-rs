@@ -761,7 +761,12 @@ impl<
                 return Ok(EngineEvent::Closed);
             }
 
-            match self.frame_one_record()? {
+            // A framing error leaves the bad header in place, so it is as
+            // fatal as a bad record.
+            let framed = self
+                .frame_one_record()
+                .inspect_err(|_| self.closed = true)?;
+            match framed {
                 Framed::Need => return Ok(EngineEvent::Recv),
                 Framed::Record {
                     start,
@@ -1138,6 +1143,7 @@ impl<
     pub(crate) fn mark_terminal(&mut self) {
         self.state = EngineState::Closed;
         self.closed = true;
+        self.orderly_close = false;
         self.send_pending_len = 0;
         self.send_acked = 0;
         self.handshake_finished_pending_ack = false;
@@ -1409,12 +1415,15 @@ mod tests {
         e.handshake_finished_pending_ack = true;
         e.pending_handshake_done = true;
         e.closed = false;
+        // A local close whose `close_notify` then failed to send.
+        e.orderly_close = true;
         e.mark_terminal();
         assert_eq!(e.send_pending_len, 0);
         assert_eq!(e.send_acked, 0);
         assert!(!e.handshake_finished_pending_ack);
         assert!(!e.pending_handshake_done);
         assert!(e.closed);
+        assert!(!e.orderly_close);
         assert!(matches!(e.state, EngineState::Closed));
     }
 
