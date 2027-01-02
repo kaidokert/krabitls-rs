@@ -113,6 +113,22 @@ fn write_client_hello_with_aes_only_narrows_cipher_suites() {
     );
 }
 
+/// The copy of the server's key taken after the flight verifies holds the
+/// widest RSA modulus the build verifies.
+#[cfg(feature = "rsa-4096")]
+#[test]
+fn server_key_copy_holds_a_4096_bit_modulus() {
+    let modulus = [0xc5; 512];
+    let view = crate::server_flight::ServerPubkey::Rsa {
+        modulus: &modulus,
+        exponent: 65537,
+    };
+    assert!(matches!(
+        super::ServerPubkeyOwned::from_view(&view),
+        Ok(super::ServerPubkeyOwned::Rsa { modulus: m, .. }) if m[..] == modulus[..]
+    ));
+}
+
 // Tests asserting byte-exact AES-128-GCM / Ed25519 fixtures. Grouped under
 // one gate (the seed-0 wire bytes only match an AES+Ed25519, no-RSA build).
 #[cfg(all(

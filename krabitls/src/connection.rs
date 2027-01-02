@@ -305,6 +305,17 @@ pub struct ServerFlightDone<S: CipherSuite, M: HandshakeMode = Live> {
     pub(crate) _mode: PhantomData<M>,
 }
 
+/// The widest RSA modulus this build verifies, so a leaf the verifier accepts
+/// also fits the copy taken once the flight has verified.
+#[cfg(feature = "rsa")]
+const SERVER_RSA_MODULUS_BYTES: usize = if cfg!(feature = "rsa-4096") {
+    512
+} else if cfg!(feature = "rsa-3072") {
+    384
+} else {
+    256
+};
+
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 // Carries a concrete pubkey for replay tooling.
@@ -316,7 +327,7 @@ pub enum ServerPubkeyOwned {
     Ed25519([u8; 32]),
     #[cfg(feature = "rsa")]
     Rsa {
-        modulus: heapless::Vec<u8, 256>,
+        modulus: heapless::Vec<u8, SERVER_RSA_MODULUS_BYTES>,
         exponent: u32,
     },
     #[cfg(feature = "mldsa")]
