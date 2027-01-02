@@ -187,6 +187,10 @@ pub(crate) struct TlsEngine<
     pub(crate) handshake_finished_pending_ack: bool,
 
     pub(crate) closed: bool,
+    /// Set by the peer's `close_notify` or a local close. A connection closed
+    /// by a fatal error leaves it unset, so a later read is not mistaken for
+    /// the end of the stream.
+    pub(crate) orderly_close: bool,
 
     /// RFC 8449 limit we advertised; caps incoming protected record body.
     pub(crate) our_recv_limit: RecordSizeLimit,
@@ -229,6 +233,7 @@ impl<
             pending_handshake_done: false,
             handshake_finished_pending_ack: false,
             closed: false,
+            orderly_close: false,
             our_recv_limit,
             peer_recv_limit,
             ph: PostHandshakeReasm::default(),
@@ -587,6 +592,10 @@ impl<
         .map_err(HandshakeError::Connection)?;
 
         if matches!(step, FlightStep::Ready) {
+            debug_assert_eq!(
+                self.recv.filled, end,
+                "bytes buffered past the server Finished"
+            );
             self.finalize_and_finish(params, rng)?;
         }
         Ok(())
@@ -716,7 +725,8 @@ impl<
         };
 
         // The client-auth flight plaintext is built into the idle `recv_record`
-        // buffer (the server flight already lives in the reassembler), avoiding
+        // buffer (the server flight already lives in the reassembler, and
+        // `recv_buffer` reads no further than the server Finished), avoiding
         // a ~1.6 KB stack frame. `recv_record` and `send_record` are disjoint
         // `scratch` fields, so the borrows don't conflict.
         let peer_limit = self.peer_recv_limit.get();
@@ -929,6 +939,7 @@ impl<
                 if level == 1 && description == 0 {
                     self.state.release(&mut self.machine);
                     self.closed = true;
+                    self.orderly_close = true;
                     Ok(())
                 } else {
                     Err(HandshakeError::Connection(ConnectionError::Alert {
@@ -1084,7 +1095,26 @@ impl<
         if self.recv.plaintext_parked() {
             return &mut [];
         }
-        &mut self.scratch.recv_record[self.recv.filled..]
+        let filled = self.recv.filled;
+        if self.state.in_data_phase() {
+            return &mut self.scratch.recv_record[filled..];
+        }
+        // The client-auth flight is built in `recv_record` once the server
+        // Finished is processed, so a handshake read stops at the end of the
+        // record being framed and nothing the server sent after it is buffered.
+        let start = self.recv.next_record;
+        let buffered = filled - start;
+        let need = if buffered < TLS_HEADER {
+            TLS_HEADER - buffered
+        } else {
+            let length = u16::from_be_bytes([
+                self.scratch.recv_record[start + 3],
+                self.scratch.recv_record[start + 4],
+            ]);
+            (TLS_HEADER + usize::from(length)).saturating_sub(buffered)
+        };
+        let end = (filled + need).min(RECV);
+        &mut self.scratch.recv_record[filled..end]
     }
 
     /// Acknowledge `n` bytes written into `recv_buffer()`. `advance(n > 0)`
@@ -1196,6 +1226,7 @@ impl<
     pub(crate) fn mark_terminal(&mut self) {
         self.state.release(&mut self.machine);
         self.closed = true;
+        self.orderly_close = false;
         self.send_pending_len = 0;
         self.send_acked = 0;
         self.handshake_finished_pending_ack = false;
@@ -1217,6 +1248,7 @@ impl<
         if !self.state.in_data_phase() {
             self.state.release(&mut self.machine);
             self.closed = true;
+            self.orderly_close = true;
             return Ok(());
         }
 
@@ -1255,6 +1287,7 @@ impl<
         self.send_pending_len = record_len;
         self.send_acked = 0;
         self.closed = true;
+        self.orderly_close = true;
         Ok(())
     }
 
@@ -1567,12 +1600,15 @@ mod tests {
         e.handshake_finished_pending_ack = true;
         e.pending_handshake_done = true;
         e.closed = false;
+        // A local close whose `close_notify` then failed to send.
+        e.orderly_close = true;
         e.mark_terminal();
         assert_eq!(e.send_pending_len, 0);
         assert_eq!(e.send_acked, 0);
         assert!(!e.handshake_finished_pending_ack);
         assert!(!e.pending_handshake_done);
         assert!(e.closed);
+        assert!(!e.orderly_close);
         assert!(matches!(e.state, EngineState::Closed));
     }
 

@@ -278,7 +278,8 @@ where
         })
     }
 
-    /// Read app data into `out`. `Ok(0)` = peer `close_notify`.
+    /// Read app data into `out`. `Ok(0)` = peer `close_notify`, or this side
+    /// closed; after a fatal error, reads return [`ConnectError::Closed`].
     pub fn read(&mut self, out: &mut [u8]) -> Result<usize, ConnectError<T::Error>> {
         if out.is_empty() {
             return Ok(0);
@@ -299,13 +300,15 @@ where
                         InternalError::HandshakeDoneInDataPhase,
                     )));
                 }
-                EngineEvent::Closed => return Ok(0),
+                EngineEvent::Closed if self.engine.orderly_close => return Ok(0),
+                EngineEvent::Closed => return Err(ConnectError::Closed),
             }
         }
     }
 
     /// Non-blocking counterpart to [`read`](Self::read). `Ok(Some(n))` = `n`
-    /// plaintext bytes (`Some(0)` ⇒ the peer sent `close_notify`); `Ok(None)`
+    /// plaintext bytes (`Some(0)` ⇒ the peer sent `close_notify`, or this side
+    /// closed; after a fatal error, [`ConnectError::Closed`]); `Ok(None)`
     /// = no application data is ready yet — service the transport (which pumps
     /// the underlying network stack) and call again.
     ///
@@ -337,7 +340,8 @@ where
                         InternalError::HandshakeDoneInDataPhase,
                     )));
                 }
-                EngineEvent::Closed => return Ok(Some(0)),
+                EngineEvent::Closed if self.engine.orderly_close => return Ok(Some(0)),
+                EngineEvent::Closed => return Err(ConnectError::Closed),
             }
         }
     }
@@ -867,5 +871,63 @@ mod tests {
             .unwrap();
         assert_eq!(ct, CT_HANDSHAKE);
         assert_eq!(content, &[HS_KEY_UPDATE, 0x00, 0x00, 0x01, 0x00]);
+    }
+
+    /// After a fatal data-phase error, a retried read reports the closed
+    /// connection instead of the `Ok(0)` that means the peer's `close_notify`.
+    #[test]
+    fn read_after_a_fatal_error_is_not_end_of_stream() {
+        // A plaintext handshake record where only application_data may arrive.
+        let injected = [CT_HANDSHAKE, 0x03, 0x03, 0x00, 0x01, 0x00];
+        let mut scratch = DefaultScratch::new();
+        let engine = TlsEngine::new(
+            &mut scratch,
+            RustCrypto,
+            EngineState::<DefaultConfig>::AppAes(app_conn(0x42, 0x43)),
+            RecordSizeLimit::from_clamped(16384),
+            RecordSizeLimit::from_clamped(16384),
+        );
+        let mut tls: Stream<'_> = TlsStream {
+            engine,
+            transport: MockIo::new(&injected),
+            _v: core::marker::PhantomData,
+        };
+
+        let mut buf = [0u8; 16];
+        assert!(matches!(
+            tls.read(&mut buf),
+            Err(ConnectError::Handshake(_))
+        ));
+        assert!(matches!(tls.read(&mut buf), Err(ConnectError::Closed)));
+        assert!(matches!(tls.try_read(&mut buf), Err(ConnectError::Closed)));
+    }
+
+    /// A record header longer than any record the stream accepts closes the
+    /// connection, so a retried read does not parse it again.
+    #[test]
+    fn read_after_an_oversized_record_header_is_closed() {
+        let injected = [CT_APPLICATION_DATA, 0x03, 0x03, 0xff, 0xff];
+        let mut scratch = DefaultScratch::new();
+        let engine = TlsEngine::new(
+            &mut scratch,
+            RustCrypto,
+            EngineState::<DefaultConfig>::AppAes(app_conn(0x42, 0x43)),
+            RecordSizeLimit::from_clamped(16384),
+            RecordSizeLimit::from_clamped(16384),
+        );
+        let mut tls: Stream<'_> = TlsStream {
+            engine,
+            transport: MockIo::new(&injected),
+            _v: core::marker::PhantomData,
+        };
+
+        let mut buf = [0u8; 16];
+        assert!(matches!(
+            tls.read(&mut buf),
+            Err(ConnectError::Handshake(
+                HandshakeError::RecordTooLarge { .. }
+            ))
+        ));
+        assert!(matches!(tls.read(&mut buf), Err(ConnectError::Closed)));
     }
 }
