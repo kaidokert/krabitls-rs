@@ -210,7 +210,8 @@ where
         })
     }
 
-    /// Read app data into `out`. `Ok(0)` = peer `close_notify`.
+    /// Read app data into `out`. `Ok(0)` = peer `close_notify`, or this side
+    /// closed; after a fatal error, reads return [`ConnectError::Closed`].
     pub fn read(&mut self, out: &mut [u8]) -> Result<usize, ConnectError<T::Error>> {
         if out.is_empty() {
             return Ok(0);
@@ -231,7 +232,8 @@ where
                         InternalError::HandshakeDoneInDataPhase,
                     )));
                 }
-                EngineEvent::Closed => return Ok(0),
+                EngineEvent::Closed if self.engine.orderly_close => return Ok(0),
+                EngineEvent::Closed => return Err(ConnectError::Closed),
             }
         }
     }
@@ -269,7 +271,8 @@ where
                         InternalError::HandshakeDoneInDataPhase,
                     )));
                 }
-                EngineEvent::Closed => return Ok(Some(0)),
+                EngineEvent::Closed if self.engine.orderly_close => return Ok(Some(0)),
+                EngineEvent::Closed => return Err(ConnectError::Closed),
             }
         }
     }
@@ -783,5 +786,33 @@ mod tests {
             .unwrap();
         assert_eq!(ct, CT_HANDSHAKE);
         assert_eq!(content, &[HS_KEY_UPDATE, 0x00, 0x00, 0x01, 0x00]);
+    }
+
+    /// After a fatal data-phase error, a retried read reports the closed
+    /// connection instead of the `Ok(0)` that means the peer's `close_notify`.
+    #[test]
+    fn read_after_a_fatal_error_is_not_end_of_stream() {
+        // A plaintext handshake record where only application_data may arrive.
+        let injected = [CT_HANDSHAKE, 0x03, 0x03, 0x00, 0x01, 0x00];
+        let mut scratch = DefaultScratch::new();
+        let engine = TlsEngine::new(
+            &mut scratch,
+            EngineState::<DefaultConfig>::AppAes(app_conn(0x42, 0x43)),
+            RecordSizeLimit::from_clamped(16384),
+            RecordSizeLimit::from_clamped(16384),
+        );
+        let mut tls: Stream<'_> = TlsStream {
+            engine,
+            transport: MockIo::new(&injected),
+            _v: core::marker::PhantomData,
+        };
+
+        let mut buf = [0u8; 16];
+        assert!(matches!(
+            tls.read(&mut buf),
+            Err(ConnectError::Handshake(_))
+        ));
+        assert!(matches!(tls.read(&mut buf), Err(ConnectError::Closed)));
+        assert!(matches!(tls.try_read(&mut buf), Err(ConnectError::Closed)));
     }
 }

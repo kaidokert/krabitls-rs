@@ -157,6 +157,10 @@ pub(crate) struct TlsEngine<
     pub(crate) handshake_finished_pending_ack: bool,
 
     pub(crate) closed: bool,
+    /// Set by the peer's `close_notify` or a local close. A connection closed
+    /// by a fatal error leaves it unset, so a later read is not mistaken for
+    /// the end of the stream.
+    pub(crate) orderly_close: bool,
 
     /// RFC 8449 limit we advertised; caps incoming protected record body.
     pub(crate) our_recv_limit: RecordSizeLimit,
@@ -197,6 +201,7 @@ impl<
             pending_handshake_done: false,
             handshake_finished_pending_ack: false,
             closed: false,
+            orderly_close: false,
             our_recv_limit,
             peer_recv_limit,
             ph: PostHandshakeReasm::default(),
@@ -867,6 +872,7 @@ impl<
                 let description = self.scratch.recv_record[body_offset + 1];
                 if level == 1 && description == 0 {
                     self.closed = true;
+                    self.orderly_close = true;
                     Ok(())
                 } else {
                     Err(HandshakeError::Connection(ConnectionError::Alert {
@@ -1149,6 +1155,7 @@ impl<
         }
         if !self.state.in_data_phase() {
             self.closed = true;
+            self.orderly_close = true;
             return Ok(());
         }
 
@@ -1176,6 +1183,7 @@ impl<
         self.send_pending_len = record_len;
         self.send_acked = 0;
         self.closed = true;
+        self.orderly_close = true;
         Ok(())
     }
 
