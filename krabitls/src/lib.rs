@@ -50,6 +50,10 @@
 #![forbid(unsafe_code)]
 
 pub(crate) mod aead;
+/// The machine traits, re-exported so a backend implements the version
+/// krabitls is built against.
+pub use krabi_crypto_hal;
+
 pub mod backends;
 pub(crate) mod bigint;
 pub(crate) mod bytecopy;
@@ -64,6 +68,8 @@ pub(crate) mod identity;
 pub(crate) mod newtype;
 pub(crate) mod reassembler;
 pub(crate) mod server_flight;
+#[cfg(test)]
+pub(crate) mod test_machine;
 pub(crate) mod traits;
 
 use errors::{ClientHelloError, ParseError, Write24Error};
@@ -174,9 +180,12 @@ pub(crate) mod consts {
     pub const NAMED_GROUP_X25519: u16 = 0x001D;
     /// secp256r1 (NIST P-256) classical ECDHE group. Unconditional so
     /// `KEY_SHARE_GROUP` / the key-share writer can name it from a
-    /// `cfg!`-false branch; advertised as a second group under `p256-kx`, or as
-    /// the primary group in a P-256-primary build (`x25519-kx` off).
+    /// `cfg!`-false branch; advertised as a second group under `p256-group`, or as
+    /// the primary group in a P-256-primary build (`x25519-group` off).
     pub const NAMED_GROUP_SECP256R1: u16 = 0x0017;
+    /// An uncompressed SEC1 P-256 point, the secp256r1 key share.
+    #[cfg(feature = "p256-group")]
+    pub const P256_SHARE_BYTES: usize = 65;
     /// `X25519MLKEM768` hybrid group (draft-ietf-tls-ecdhe-mlkem). Unconditional
     /// so the key-share writer can name it from a `cfg!(feature = "mlkem")`-false
     /// branch; only advertised when the feature is on.
@@ -185,12 +194,12 @@ pub(crate) mod consts {
     /// `ecdsa_secp256r1_sha256` / `ecdsa_secp384r1_sha384` — ECDSA over the
     /// CertificateVerify content, the signature carried as a DER `ECDSA-Sig-Value`.
     /// RFC 8446 §4.2.3. Unconditional so the ClientHello writer can name them from
-    /// a `cfg!(feature = "ecdsa")`-false branch; emission and verification are gated.
+    /// a `cfg!(feature = "ecdsa-certs")`-false branch; emission and verification are gated.
     pub const SIG_SCHEME_ECDSA_P256: u16 = 0x0403;
     pub const SIG_SCHEME_ECDSA_P384: u16 = 0x0503;
     /// `rsa_pss_rsae_sha256` — RSASSA-PSS with the leaf's RSAE key encoding,
     /// MGF1-SHA-256, salt_len = hash output (32 B). RFC 8446 §4.2.3.
-    // Unconditional so it can be named from `cfg!(feature = "rsa")`-false
+    // Unconditional so it can be named from `cfg!(feature = "rsa-certs")`-false
     // branches in the ClientHello writer; the actual emission stays gated.
     pub const SIG_SCHEME_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
     /// `mldsa44` / `mldsa65` / `mldsa87` — pure ML-DSA (FIPS 204) over the
@@ -232,29 +241,29 @@ pub(crate) mod consts {
 use consts::*;
 
 const EXT_SUPPORTED_VERSIONS_TOTAL: u16 = 4 + 3;
-// supported_groups: the primary group, plus secp256r1 under `p256-kx`.
+// supported_groups: the primary group, plus secp256r1 under `p256-group`.
 const SUPPORTED_GROUPS_COUNT: u16 =
-    cfg!(feature = "x25519-kx") as u16 + cfg!(feature = "p256-kx") as u16;
+    cfg!(feature = "x25519-group") as u16 + cfg!(feature = "p256-group") as u16;
 // ext header (4) + list_len (2) + 2 bytes per group.
 const EXT_SUPPORTED_GROUPS_TOTAL: u16 = 4 + 2 + 2 * SUPPORTED_GROUPS_COUNT;
 // Schemes this build can advertise in signature_algorithms: ed25519, the two
-// ECDSA schemes with `ecdsa`, rsa_pss with `rsa`, the three ML-DSA schemes with
-// `mldsa`. The writer drops the ones `ClientHelloOptions` omits. Single source
-// for both the ext sizing and the writer below.
+// ECDSA schemes with `ecdsa-certs`, rsa_pss with `rsa-certs`, the three ML-DSA
+// schemes with `mldsa`. The writer drops the ones `ClientHelloOptions` omits.
+// Single source for both the ext sizing and the writer below.
 const SIG_SCHEME_COUNT: u16 = 1
-    + cfg!(feature = "rsa") as u16
+    + cfg!(feature = "rsa-certs") as u16
     + 3 * cfg!(feature = "mldsa") as u16
-    + 2 * cfg!(feature = "ecdsa") as u16;
+    + 2 * cfg!(feature = "ecdsa-certs") as u16;
 // 4-byte ext header + 2-byte list-len + 2 bytes per scheme.
 const EXT_SIGNATURE_ALGORITHMS_TOTAL: u16 = 4 + 2 + 2 * SIG_SCHEME_COUNT;
 // The single named group we advertise in supported_groups + key_share:
 // X25519MLKEM768 under `mlkem`, otherwise plain X25519.
 const KEY_SHARE_GROUP: u16 = if cfg!(feature = "mlkem") {
     NAMED_GROUP_X25519MLKEM768
-} else if cfg!(feature = "x25519-kx") {
+} else if cfg!(feature = "x25519-group") {
     NAMED_GROUP_X25519
 } else {
-    // `x25519-kx` off ⇒ secp256r1 is the sole/primary group (the
+    // `x25519-group` off ⇒ secp256r1 is the sole/primary group (the
     // at-least-one-KX guard below rejects the no-KX build).
     NAMED_GROUP_SECP256R1
 };
@@ -263,10 +272,10 @@ const KEY_SHARE_GROUP: u16 = if cfg!(feature = "mlkem") {
 // (32); plain X25519 is 32; a P-256-primary build carries the 65-byte SEC1 point.
 #[cfg(feature = "mlkem")]
 const KEY_SHARE_KEY_LEN: usize = backends::mlkem::MLKEM768_EK_BYTES + 32;
-#[cfg(all(not(feature = "mlkem"), feature = "x25519-kx"))]
+#[cfg(all(not(feature = "mlkem"), feature = "x25519-group"))]
 const KEY_SHARE_KEY_LEN: usize = 32;
-#[cfg(all(not(feature = "mlkem"), not(feature = "x25519-kx")))]
-const KEY_SHARE_KEY_LEN: usize = backends::ecdhe::P256_SHARE_BYTES;
+#[cfg(all(not(feature = "mlkem"), not(feature = "x25519-group")))]
+const KEY_SHARE_KEY_LEN: usize = crate::consts::P256_SHARE_BYTES;
 // key_exchange is a u16-prefixed wire field; a future KEM whose key overflowed
 // u16 would silently truncate the length prefixes derived from it.
 const _: () = assert!(KEY_SHARE_KEY_LEN <= u16::MAX as usize);
@@ -281,13 +290,13 @@ pub(crate) const PRIMARY_PUB_LEN: usize = KEY_SHARE_KEY_LEN;
 const PRIMARY_KEY_SHARE_ENTRY: u16 = 4 + KEY_SHARE_KEY_LEN_U16;
 // secp256r1 second key_share entry: group (2) + key_len (2) + SEC1 point (65).
 // Only present when P-256 is a secondary group (X25519 primary + p256-kx); when
-// `x25519-kx` is off, P-256 is the primary entry, so there is no second entry.
-#[cfg(all(feature = "p256-kx", feature = "x25519-kx"))]
+// `x25519-group` is off, P-256 is the primary entry, so there is no second entry.
+#[cfg(all(feature = "p256-group", feature = "x25519-group"))]
 const P256_KX_ENTRY_LEN: u16 = 4 + 65;
-#[cfg(not(all(feature = "p256-kx", feature = "x25519-kx")))]
+#[cfg(not(all(feature = "p256-group", feature = "x25519-group")))]
 const P256_KX_ENTRY_LEN: u16 = 0;
-#[cfg(feature = "p256-kx")]
-const _: () = assert!(backends::ecdhe::P256_SHARE_BYTES == 65);
+#[cfg(feature = "p256-group")]
+const _: () = assert!(crate::consts::P256_SHARE_BYTES == 65);
 // client_shares list: the primary entry, plus the secp256r1 entry under p256-kx.
 const KEY_SHARE_LIST_LEN: u16 = PRIMARY_KEY_SHARE_ENTRY + P256_KX_ENTRY_LEN;
 // key_share extension_data: client_shares list_len (2) + the entries.
@@ -302,12 +311,12 @@ compile_error!(
     "krabitls requires at least one of `cipher-aes` (default) or `chacha20` to provide a cipher suite"
 );
 
-// A ClientHello with no supported_groups / key_share is unusable. `x25519-kx`
-// (default) and `p256-kx` are the two key-exchange groups; at least one must be
-// on. `mlkem` (X25519MLKEM768) is a hybrid on X25519, so it pulls in `x25519-kx`.
-#[cfg(not(any(feature = "x25519-kx", feature = "p256-kx")))]
+// A ClientHello with no supported_groups / key_share is unusable. `x25519-group`
+// and `p256-group` are the two key-exchange groups; at least one must be on.
+// `mlkem` (X25519MLKEM768) is a hybrid on X25519, so it pulls in `x25519-kx`.
+#[cfg(not(any(feature = "x25519-group", feature = "p256-group")))]
 compile_error!(
-    "krabitls requires at least one key-exchange group: `x25519-kx` (default) or `p256-kx`"
+    "krabitls requires at least one key-exchange group: `x25519-group` (default) or `p256-group`"
 );
 
 const CH_CIPHER_SUITES_COUNT: usize =
@@ -354,13 +363,20 @@ pub(crate) struct ClientHelloOptions<'a> {
     pub alpn: Option<&'a [&'a [u8]]>,
     /// Suite list to advertise. See [`SuiteList`].
     pub suites: SuiteList,
+    /// Leave `ecdsa_secp256r1_sha256` out of `signature_algorithms`, for a
+    /// verify backend that does not verify P-256. Ignored without
+    /// `feature = "ecdsa-certs"`, where it is never offered.
+    pub omit_ecdsa_p256: bool,
     /// Leave `ecdsa_secp384r1_sha384` out of `signature_algorithms`, for a
     /// verify backend that does not verify P-384. Ignored without
-    /// `feature = "ecdsa"`, where it is never offered.
+    /// `feature = "ecdsa-certs"`, where it is never offered.
     pub omit_ecdsa_p384: bool,
     /// Leave `ed25519` out of `signature_algorithms`, for a verify backend
     /// that does not verify Ed25519. Another scheme must remain.
     pub omit_ed25519: bool,
+    /// Leave `rsa_pss_rsae_sha256` out of `signature_algorithms`. Ignored
+    /// without the `rsa-certs` feature.
+    pub omit_rsa: bool,
     /// ML-KEM-768 encapsulation key for the `X25519MLKEM768` key_share. Set by
     /// the connection layer once it has generated the ephemeral KEM keypair;
     /// the writer prepends it to the X25519 public key. `None` is a bug under
@@ -370,10 +386,10 @@ pub(crate) struct ClientHelloOptions<'a> {
     /// secp256r1 SEC1 public point for the P-256 *second* `key_share` entry. Set
     /// by the connection layer from the generated ephemeral; `None` is a bug (the
     /// writer errors rather than emit a short key_share). Only present when P-256
-    /// is a second group (X25519 primary + `p256-kx`); in a P-256-primary build
-    /// (`x25519-kx` off) the point is passed as the primary `primary_pub`.
-    #[cfg(all(feature = "p256-kx", feature = "x25519-kx"))]
-    pub p256_pub: Option<&'a [u8; backends::ecdhe::P256_SHARE_BYTES]>,
+    /// is a second group (X25519 primary + `p256-group`); in a P-256-primary build
+    /// (`x25519-group` off) the point is passed as the primary `primary_pub`.
+    #[cfg(all(feature = "p256-group", feature = "x25519-group"))]
+    pub p256_pub: Option<&'a [u8; crate::consts::P256_SHARE_BYTES]>,
 }
 
 /// Fixed-extension total when the caller supplies no SNI.
@@ -506,7 +522,10 @@ pub(crate) const fn client_hello_len_with(opts: &ClientHelloOptions<'_>) -> usiz
 
 /// Signature schemes of the compile-time list that `opts` leaves out.
 const fn omitted_sig_schemes(opts: &ClientHelloOptions<'_>) -> u16 {
-    (cfg!(feature = "ecdsa") && opts.omit_ecdsa_p384) as u16 + opts.omit_ed25519 as u16
+    (cfg!(feature = "ecdsa-certs") && opts.omit_ecdsa_p256) as u16
+        + (cfg!(feature = "ecdsa-certs") && opts.omit_ecdsa_p384) as u16
+        + (cfg!(feature = "rsa-certs") && opts.omit_rsa) as u16
+        + opts.omit_ed25519 as u16
 }
 
 const fn ch_total_len_fixed_schemes(
@@ -524,7 +543,7 @@ const fn ch_total_len_fixed_schemes(
 
 /// Serialized size of the ClientHello the default-opts writer produces
 /// when no SNI is supplied. 117 bytes by default, 119 with
-/// `feature = "rsa"` (one extra scheme entry), 123 with `feature = "mldsa"`
+/// `feature = "rsa-certs"` (one extra scheme entry), 123 with `feature = "mldsa"`
 /// (three extra scheme entries) in the signature_algorithms extension. The
 /// optional `legacy_session_id` and ALPN extension are off in the default
 /// opts, so this baseline is unaffected by them.
@@ -546,7 +565,7 @@ const _: () = assert!(
             // full secp256r1 key_share entry (P256_KX_ENTRY_LEN). Both are zero
             // when P-256 is the primary group (x25519-kx off).
             + P256_KX_ENTRY_LEN as usize
-            + 2 * cfg!(all(feature = "p256-kx", feature = "x25519-kx")) as usize
+            + 2 * cfg!(all(feature = "p256-group", feature = "x25519-group")) as usize
 );
 
 /// Big-endian byte-emission helpers layered on top of [`embedded_io::Write`].
@@ -697,8 +716,8 @@ pub(crate) fn write_client_hello_with<W: Write>(
     out.write_u16(2 * SUPPORTED_GROUPS_COUNT)?; // named_group_list len
     out.write_u16(KEY_SHARE_GROUP)?;
     // secp256r1 as a second named group only when X25519 is the primary; with
-    // `x25519-kx` off, KEY_SHARE_GROUP already is secp256r1.
-    #[cfg(all(feature = "p256-kx", feature = "x25519-kx"))]
+    // `x25519-group` off, KEY_SHARE_GROUP already is secp256r1.
+    #[cfg(all(feature = "p256-group", feature = "x25519-group"))]
     out.write_u16(NAMED_GROUP_SECP256R1)?;
 
     out.write_u16(EXT_SIGNATURE_ALGORITHMS)?;
@@ -707,13 +726,15 @@ pub(crate) fn write_client_hello_with<W: Write>(
     if !opts.omit_ed25519 {
         out.write_u16(SIG_SCHEME_ED25519)?;
     }
-    if cfg!(feature = "ecdsa") {
-        out.write_u16(SIG_SCHEME_ECDSA_P256)?;
+    if cfg!(feature = "ecdsa-certs") {
+        if !opts.omit_ecdsa_p256 {
+            out.write_u16(SIG_SCHEME_ECDSA_P256)?;
+        }
         if !opts.omit_ecdsa_p384 {
             out.write_u16(SIG_SCHEME_ECDSA_P384)?;
         }
     }
-    if cfg!(feature = "rsa") {
+    if cfg!(feature = "rsa-certs") && !opts.omit_rsa {
         out.write_u16(SIG_SCHEME_RSA_PSS_RSAE_SHA256)?;
     }
     if cfg!(feature = "mldsa") {
@@ -771,10 +792,10 @@ pub(crate) fn write_client_hello_with<W: Write>(
     // Second key_share entry: the secp256r1 SEC1 point, only when X25519 is the
     // primary and P-256 is offered alongside (RFC 8446 orders entries by client
     // preference; the server picks whichever group it supports).
-    #[cfg(all(feature = "p256-kx", feature = "x25519-kx"))]
+    #[cfg(all(feature = "p256-group", feature = "x25519-group"))]
     {
         out.write_u16(NAMED_GROUP_SECP256R1)?;
-        out.write_u16(backends::ecdhe::P256_SHARE_BYTES as u16)?;
+        out.write_u16(crate::consts::P256_SHARE_BYTES as u16)?;
         out.write_all(opts.p256_pub.ok_or(ClientHelloError::MissingP256KeyShare)?)?;
     }
 
@@ -800,15 +821,15 @@ pub(crate) struct ServerHelloView<'a> {
     /// Selected TLS version (from `supported_versions`). Validated to be `0x0304`.
     pub selected_version: u16,
     /// The named group the server selected in its key_share — the primary
-    /// (`KEY_SHARE_GROUP`) or, under `p256-kx`, `NAMED_GROUP_SECP256R1`. The DH
+    /// (`KEY_SHARE_GROUP`) or, under `p256-group`, `NAMED_GROUP_SECP256R1`. The DH
     /// path dispatches on it.
     pub selected_group: u16,
     /// Server's ephemeral X25519 public key (32 bytes) — `Some` iff the server
     /// selected the primary group (under `mlkem`, the trailing 32 bytes of the
     /// `X25519MLKEM768` share). `None` when it selected secp256r1. Absent from a
-    /// P-256-primary build (`x25519-kx` off), where secp256r1 is the primary
+    /// P-256-primary build (`x25519-group` off), where secp256r1 is the primary
     /// group and its share lands in `p256_share`.
-    #[cfg(feature = "x25519-kx")]
+    #[cfg(feature = "x25519-group")]
     pub x25519_share: Option<&'a [u8; 32]>,
     /// The full `X25519MLKEM768` server key_share (`ML-KEM ct || X25519 pub`) as
     /// one contiguous slice, `Some` iff the hybrid group was selected — exactly
@@ -817,8 +838,8 @@ pub(crate) struct ServerHelloView<'a> {
     pub hybrid_share: Option<&'a [u8]>,
     /// Server's secp256r1 SEC1 point (65 bytes), `Some` iff the server selected
     /// secp256r1.
-    #[cfg(feature = "p256-kx")]
-    pub p256_share: Option<&'a [u8; backends::ecdhe::P256_SHARE_BYTES]>,
+    #[cfg(feature = "p256-group")]
+    pub p256_share: Option<&'a [u8; crate::consts::P256_SHARE_BYTES]>,
 }
 
 /// Parse a complete TLS record carrying a `server_hello` handshake message.
@@ -898,12 +919,12 @@ pub(crate) fn parse_server_hello(input: &[u8]) -> Result<ServerHelloView<'_>, Pa
 
     let mut selected_version: Option<u16> = None;
     let mut selected_group: Option<u16> = None;
-    #[cfg(feature = "x25519-kx")]
+    #[cfg(feature = "x25519-group")]
     let mut x25519_share: Option<&[u8; 32]> = None;
     #[cfg(feature = "mlkem")]
     let mut hybrid_share: Option<&[u8]> = None;
-    #[cfg(feature = "p256-kx")]
-    let mut p256_share: Option<&[u8; backends::ecdhe::P256_SHARE_BYTES]> = None;
+    #[cfg(feature = "p256-group")]
+    let mut p256_share: Option<&[u8; crate::consts::P256_SHARE_BYTES]> = None;
 
     let mut e = Reader::new(ext_body);
     while !e.at_end() {
@@ -948,26 +969,26 @@ pub(crate) fn parse_server_hello(input: &[u8]) -> Result<ServerHelloView<'_>, Pa
                         x25519_share = Some(x.try_into().map_err(|_| ParseError::BadKeyShare)?);
                         hybrid_share = Some(key);
                     }
-                    #[cfg(all(not(feature = "mlkem"), feature = "x25519-kx"))]
+                    #[cfg(all(not(feature = "mlkem"), feature = "x25519-group"))]
                     {
                         x25519_share = Some(key.try_into().map_err(|_| ParseError::BadKeyShare)?);
                     }
-                    // `x25519-kx` off ⇒ KEY_SHARE_GROUP *is* secp256r1: the primary
+                    // `x25519-group` off ⇒ KEY_SHARE_GROUP *is* secp256r1: the primary
                     // share is the P-256 SEC1 point.
-                    #[cfg(all(not(feature = "mlkem"), not(feature = "x25519-kx")))]
+                    #[cfg(all(not(feature = "mlkem"), not(feature = "x25519-group")))]
                     {
                         p256_share = Some(key.try_into().map_err(|_| ParseError::BadKeyShare)?);
                     }
                 } else {
                     // The only other group we can have advertised is secp256r1 as a
                     // second group (X25519 primary + p256-kx).
-                    #[cfg(all(feature = "p256-kx", feature = "x25519-kx"))]
+                    #[cfg(all(feature = "p256-group", feature = "x25519-group"))]
                     if group == NAMED_GROUP_SECP256R1 {
                         p256_share = Some(key.try_into().map_err(|_| ParseError::BadKeyShare)?);
                     } else {
                         return Err(ParseError::BadKeyShare);
                     }
-                    #[cfg(not(all(feature = "p256-kx", feature = "x25519-kx")))]
+                    #[cfg(not(all(feature = "p256-group", feature = "x25519-group")))]
                     return Err(ParseError::BadKeyShare);
                 }
                 selected_group = Some(group);
@@ -982,13 +1003,13 @@ pub(crate) fn parse_server_hello(input: &[u8]) -> Result<ServerHelloView<'_>, Pa
     let selected_group = selected_group.ok_or(ParseError::BadKeyShare)?;
     // The selected group's share must be present (under mlkem the primary path
     // also carries the X25519 component; the ML-KEM ciphertext is checked at
-    // decapsulation). The primary group is X25519(MLKEM) under `x25519-kx`, else
+    // decapsulation). The primary group is X25519(MLKEM) under `x25519-group`, else
     // secp256r1.
-    #[cfg(feature = "x25519-kx")]
+    #[cfg(feature = "x25519-group")]
     if selected_group == KEY_SHARE_GROUP && x25519_share.is_none() {
         return Err(ParseError::BadKeyShare);
     }
-    #[cfg(not(feature = "x25519-kx"))]
+    #[cfg(not(feature = "x25519-group"))]
     if selected_group == KEY_SHARE_GROUP && p256_share.is_none() {
         return Err(ParseError::BadKeyShare);
     }
@@ -998,11 +1019,11 @@ pub(crate) fn parse_server_hello(input: &[u8]) -> Result<ServerHelloView<'_>, Pa
         cipher_suite,
         selected_version: selected_version.ok_or(ParseError::BadSupportedVersions)?,
         selected_group,
-        #[cfg(feature = "x25519-kx")]
+        #[cfg(feature = "x25519-group")]
         x25519_share,
         #[cfg(feature = "mlkem")]
         hybrid_share,
-        #[cfg(feature = "p256-kx")]
+        #[cfg(feature = "p256-group")]
         p256_share,
     })
 }
@@ -1075,6 +1096,12 @@ impl<'a> Reader<'a> {
         self.take(n)
     }
 }
+
+// In this repository the fixtures dev-dependency turns `ed25519` on. The
+// published crate has that path dependency stripped, so there the feature
+// has to be asked for.
+#[cfg(all(test, not(feature = "ed25519")))]
+compile_error!("krabitls's tests replay Ed25519 fixtures: add `--features ed25519`");
 
 #[cfg(test)]
 mod tests;

@@ -7,6 +7,9 @@
 //! crypto so the `.text` delta isolates the krabitls + AEAD + sig-verify
 //! cost.
 
+#[cfg(all(feature = "canned-replay", feature = "hal"))]
+mod hal;
+
 // Static placement for `DefaultScratch` (≈37 KiB). Sized for arbitrary
 // RSA chains; placing it on the stack would blow a small MCU's SRAM
 // alongside the crypto stack frame and corrupt `.bss`, which manifests as
@@ -302,6 +305,10 @@ mod fixture_mlkem_mldsa_facade {
 // Shared by every facade variant. Gated to "a valid fixture combo is active"
 // so a contradictory feature pair (which compiles no fixture module, hence no
 // run/baseline function) doesn't drag in unused imports.
+#[cfg(feature = "hal")]
+use hal::DefaultStream;
+#[cfg(not(feature = "hal"))]
+use krabitls::client::DefaultStream;
 #[cfg(all(
     feature = "canned-replay",
     any(
@@ -320,7 +327,7 @@ mod fixture_mlkem_mldsa_facade {
 ))]
 use {
     core::hint::black_box,
-    krabitls::client::{ClientParams, DefaultStream},
+    krabitls::client::ClientParams,
     krabitls_fixtures::{CannedTransport, SeededRng},
 };
 
@@ -334,6 +341,21 @@ use {
 use krabitls::client::RuntimeSuitePolicy;
 
 #[cfg(all(
+    feature = "hal",
+    feature = "canned-replay",
+    feature = "cipher-aes",
+    feature = "ecdsa",
+    feature = "client-auth",
+    not(feature = "p256-kx"),
+    not(feature = "blinding"),
+    not(feature = "chacha20"),
+    not(feature = "rsa"),
+    not(feature = "mlkem"),
+    not(feature = "mldsa"),
+))]
+use hal::EcdsaClientAuth;
+#[cfg(all(
+    not(feature = "hal"),
     feature = "canned-replay",
     feature = "cipher-aes",
     feature = "ecdsa",
@@ -473,6 +495,19 @@ use krabitls::client::{Clocked, DefaultConfig, PinOrSelfSigned, SafeStrategy, Ti
     not(feature = "jedisct"),
 ))]
 use krabitls::{backends::DerCert, client::TlsStream};
+
+/// Whether the client's second flight is the captured one. The software hal
+/// machines draw their signing entropy differently from the built-in signers,
+/// and an ECDSA signature's DER length depends on its value, so on them only
+/// the record header's type and version are compared.
+#[cfg(all(feature = "canned-replay", feature = "client-auth"))]
+fn same_flight(sent: &[u8], captured: &[u8]) -> bool {
+    if cfg!(feature = "hal") {
+        sent.len() > 5 && sent[..3] == captured[..3]
+    } else {
+        sent == captured
+    }
+}
 
 /// Drive the full facade handshake against canned seed-0 fixtures.
 ///
@@ -806,8 +841,8 @@ pub fn baseline_aes_rsa2048_facade() -> bool {
 /// AES-128-GCM + Ed25519 facade variant, HKDF via jedisct1's `hmac-sha256`.
 ///
 /// Reuses the AES+Ed25519 fixture (wire bytes are identical regardless of
-/// which `HkdfSha256` impl produces them) and swaps the config's `Hkdf`
-/// associated type to [`JedisctCrypto`].
+/// which machine produces them) and sets the config's `Machine` to
+/// [`JedisctCrypto`].
 #[cfg(all(
     feature = "canned-replay",
     feature = "jedisct",
@@ -834,10 +869,9 @@ fn connect_check_aes_ed25519_jedisct(
 ) -> Result<(), ()> {
     pub struct JedisctConfig;
     impl ClientConfig for JedisctConfig {
-        type Hkdf = JedisctCrypto;
+        type Machine = JedisctCrypto;
         type CertParser = DerCert;
         type Verifiers = RustCrypto;
-        type Aead = RustCrypto;
         type Kx = RustCrypto;
         const SUITES: ConfigSuitePolicy = ConfigSuitePolicy::AesOnly;
     }
@@ -1062,15 +1096,13 @@ fn connect_check_aes_ecdsa_chain(scratch: &mut krabitls::client::DefaultScratch)
     let params = ClientParams::with_strategy("chain.test", verify);
 
     // MAX_CHAIN = 10 to admit the 9-cert transmitted chain (leaf + 8 intermediates).
-    let tls = krabitls::client::TlsStream::<
-        _,
-        krabitls::client::DefaultConfig,
-        _,
-        16384,
-        16645,
-        4096,
-        10,
-    >::connect(&params, scratch, transport, &mut rng)
+    #[cfg(not(feature = "hal"))]
+    type Config = krabitls::client::DefaultConfig;
+    #[cfg(feature = "hal")]
+    type Config = hal::Config;
+    let tls = krabitls::client::TlsStream::<_, Config, _, 16384, 16645, 4096, 10>::connect(
+        &params, scratch, transport, &mut rng,
+    )
     .map_err(|_| ())?;
 
     let captured = tls.transport().captured_tx();
@@ -1163,10 +1195,9 @@ fn connect_check_aes_ecdsa_mtls(scratch: &mut krabitls::client::DefaultScratch) 
     let tls = DefaultStream::connect(&params, scratch, transport, &mut rng).map_err(|_| ())?;
 
     let captured = tls.transport().captured_tx();
-    let expected_len = client_hello.len() + client_flight.len();
-    if captured.len() != expected_len
+    if captured.len() < client_hello.len()
         || captured[..client_hello.len()] != client_hello[..]
-        || captured[client_hello.len()..] != client_flight[..]
+        || !same_flight(&captured[client_hello.len()..], client_flight)
     {
         return Err(());
     }
@@ -1512,6 +1543,21 @@ mod fixture_ed25519_mtls_facade {
 }
 
 #[cfg(all(
+    feature = "hal",
+    feature = "canned-replay",
+    feature = "cipher-aes",
+    feature = "client-auth",
+    not(feature = "blinding"),
+    not(feature = "chacha20"),
+    not(feature = "rsa"),
+    not(feature = "mldsa"),
+    not(feature = "ecdsa"),
+    not(feature = "mlkem"),
+    not(feature = "p256-kx"),
+))]
+use hal::Ed25519ClientAuth;
+#[cfg(all(
+    not(feature = "hal"),
     feature = "canned-replay",
     feature = "cipher-aes",
     feature = "client-auth",
@@ -1579,10 +1625,9 @@ fn connect_check_ed25519_mtls(scratch: &mut krabitls::client::DefaultScratch) ->
     let tls = DefaultStream::connect(&params, scratch, transport, &mut rng).map_err(|_| ())?;
 
     let captured = tls.transport().captured_tx();
-    let expected_len = client_hello.len() + client_flight.len();
-    if captured.len() != expected_len
+    if captured.len() < client_hello.len()
         || captured[..client_hello.len()] != client_hello[..]
-        || captured[client_hello.len()..] != client_flight[..]
+        || !same_flight(&captured[client_hello.len()..], client_flight)
     {
         return Err(());
     }
@@ -1654,6 +1699,21 @@ mod fixture_p256_mtls_facade {
 }
 
 #[cfg(all(
+    feature = "hal",
+    feature = "canned-replay",
+    feature = "cipher-aes",
+    feature = "p256-kx",
+    feature = "ecdsa",
+    feature = "client-auth",
+    not(feature = "blinding"),
+    not(feature = "chacha20"),
+    not(feature = "rsa"),
+    not(feature = "mldsa"),
+    not(feature = "mlkem"),
+))]
+use hal::EcdsaClientAuth as EcdsaClientAuthP256;
+#[cfg(all(
+    not(feature = "hal"),
     feature = "canned-replay",
     feature = "cipher-aes",
     feature = "p256-kx",
@@ -1721,10 +1781,9 @@ fn connect_check_p256_mtls(scratch: &mut krabitls::client::DefaultScratch) -> Re
     let tls = DefaultStream::connect(&params, scratch, transport, &mut rng).map_err(|_| ())?;
 
     let captured = tls.transport().captured_tx();
-    let expected_len = client_hello.len() + client_flight.len();
-    if captured.len() != expected_len
+    if captured.len() < client_hello.len()
         || captured[..client_hello.len()] != client_hello[..]
-        || captured[client_hello.len()..] != client_flight[..]
+        || !same_flight(&captured[client_hello.len()..], client_flight)
     {
         return Err(());
     }
@@ -1812,6 +1871,21 @@ mod fixture_rsa_mtls_facade {
 }
 
 #[cfg(all(
+    feature = "hal-rsa",
+    feature = "canned-replay",
+    feature = "cipher-aes",
+    feature = "rsa",
+    feature = "client-auth",
+    not(feature = "p256-kx"),
+    not(feature = "blinding"),
+    not(feature = "chacha20"),
+    not(feature = "mldsa"),
+    not(feature = "ecdsa"),
+    not(feature = "mlkem"),
+))]
+use hal::RsaClientAuth;
+#[cfg(all(
+    not(feature = "hal-rsa"),
     feature = "canned-replay",
     feature = "cipher-aes",
     feature = "rsa",
@@ -1860,6 +1934,7 @@ fn connect_check_rsa_mtls(scratch: &mut krabitls::client::DefaultScratch) -> Res
     let client_hello = &fixture_rsa_mtls_facade::CLIENT_HELLO;
     let client_flight = &fixture_rsa_mtls_facade::CLIENT_SECOND_FLIGHT;
 
+    #[cfg(not(feature = "hal-rsa"))]
     let signer = RsaClientAuth::from_components(
         &fixture_rsa_mtls_facade::CLIENT_N,
         fixture_rsa_mtls_facade::CLIENT_E,
@@ -1867,6 +1942,12 @@ fn connect_check_rsa_mtls(scratch: &mut krabitls::client::DefaultScratch) -> Res
         fixture_rsa_mtls_facade::CLIENT_LEAF,
     )
     .map_err(|_| ())?;
+    #[cfg(feature = "hal-rsa")]
+    let signer = RsaClientAuth::fixture_key(
+        &fixture_rsa_mtls_facade::CLIENT_N,
+        fixture_rsa_mtls_facade::CLIENT_E,
+        fixture_rsa_mtls_facade::CLIENT_LEAF,
+    )?;
     let mut rng = SeededRng::new(0);
     let transport = CannedTransport::<
         {
@@ -1881,10 +1962,9 @@ fn connect_check_rsa_mtls(scratch: &mut krabitls::client::DefaultScratch) -> Res
     let tls = DefaultStream::connect(&params, scratch, transport, &mut rng).map_err(|_| ())?;
 
     let captured = tls.transport().captured_tx();
-    let expected_len = client_hello.len() + client_flight.len();
-    if captured.len() != expected_len
+    if captured.len() < client_hello.len()
         || captured[..client_hello.len()] != client_hello[..]
-        || captured[client_hello.len()..] != client_flight[..]
+        || !same_flight(&captured[client_hello.len()..], client_flight)
     {
         return Err(());
     }
@@ -2010,6 +2090,7 @@ fn connect_check_rsa_mtls_srv(scratch: &mut krabitls::client::DefaultScratch) ->
     let client_hello = &fixture_rsa_mtls_srv_facade::CLIENT_HELLO;
     let client_flight = &fixture_rsa_mtls_srv_facade::CLIENT_SECOND_FLIGHT;
 
+    #[cfg(not(feature = "hal-rsa"))]
     let signer = RsaClientAuth::from_components(
         &fixture_rsa_mtls_srv_facade::CLIENT_N,
         fixture_rsa_mtls_srv_facade::CLIENT_E,
@@ -2017,6 +2098,12 @@ fn connect_check_rsa_mtls_srv(scratch: &mut krabitls::client::DefaultScratch) ->
         fixture_rsa_mtls_srv_facade::CLIENT_LEAF,
     )
     .map_err(|_| ())?;
+    #[cfg(feature = "hal-rsa")]
+    let signer = RsaClientAuth::fixture_key(
+        &fixture_rsa_mtls_srv_facade::CLIENT_N,
+        fixture_rsa_mtls_srv_facade::CLIENT_E,
+        fixture_rsa_mtls_srv_facade::CLIENT_LEAF,
+    )?;
     let mut rng = SeededRng::new(0);
     let transport = CannedTransport::<
         {
@@ -2031,10 +2118,9 @@ fn connect_check_rsa_mtls_srv(scratch: &mut krabitls::client::DefaultScratch) ->
     let tls = DefaultStream::connect(&params, scratch, transport, &mut rng).map_err(|_| ())?;
 
     let captured = tls.transport().captured_tx();
-    let expected_len = client_hello.len() + client_flight.len();
-    if captured.len() != expected_len
+    if captured.len() < client_hello.len()
         || captured[..client_hello.len()] != client_hello[..]
-        || captured[client_hello.len()..] != client_flight[..]
+        || !same_flight(&captured[client_hello.len()..], client_flight)
     {
         return Err(());
     }
@@ -2109,6 +2195,21 @@ mod fixture_chacha_mtls_facade {
 }
 
 #[cfg(all(
+    feature = "hal",
+    feature = "canned-replay",
+    feature = "chacha20",
+    feature = "client-auth",
+    not(feature = "blinding"),
+    not(feature = "cipher-aes"),
+    not(feature = "rsa"),
+    not(feature = "mldsa"),
+    not(feature = "ecdsa"),
+    not(feature = "mlkem"),
+    not(feature = "p256-kx"),
+))]
+use hal::Ed25519ClientAuth as ChaChaEd25519ClientAuth;
+#[cfg(all(
+    not(feature = "hal"),
     feature = "canned-replay",
     feature = "chacha20",
     feature = "client-auth",
@@ -2175,10 +2276,9 @@ fn connect_check_chacha_mtls(scratch: &mut krabitls::client::DefaultScratch) -> 
     let tls = DefaultStream::connect(&params, scratch, transport, &mut rng).map_err(|_| ())?;
 
     let captured = tls.transport().captured_tx();
-    let expected_len = client_hello.len() + client_flight.len();
-    if captured.len() != expected_len
+    if captured.len() < client_hello.len()
         || captured[..client_hello.len()] != client_hello[..]
-        || captured[client_hello.len()..] != client_flight[..]
+        || !same_flight(&captured[client_hello.len()..], client_flight)
     {
         return Err(());
     }

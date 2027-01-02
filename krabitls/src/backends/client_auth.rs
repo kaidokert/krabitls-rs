@@ -1,11 +1,13 @@
-//! Default Ed25519 (and, under `feature = "rsa"`, RSA-PSS)
-//! [`ClientAuth`] implementations for mutual TLS.
+//! Default [`ClientAuth`] implementations for mutual TLS: Ed25519 under
+//! `feature = "ed25519"`, RSA-PSS under `feature = "rsa"`, ECDSA under
+//! `feature = "ecdsa"`.
 
+#[cfg(feature = "ed25519")]
 use ed25519_heapless::SigningKey;
 use rand_core::TryCryptoRng;
-#[cfg(feature = "blinding")]
+#[cfg(all(feature = "ed25519", feature = "blinding"))]
 use signature::RandomizedSigner;
-#[cfg(not(feature = "blinding"))]
+#[cfg(all(feature = "ed25519", not(feature = "blinding")))]
 use signature::Signer;
 
 #[cfg(feature = "rsa")]
@@ -26,9 +28,11 @@ use {
 #[cfg(any(feature = "rsa", feature = "ecdsa"))]
 use sha2::Digest as _;
 
+#[cfg(feature = "ed25519")]
 use crate::bigint::Curve25519CtBn as Bn;
 #[cfg(feature = "rsa")]
 use crate::bigint::RsaSignBn as SignBn;
+#[cfg(feature = "ed25519")]
 use crate::consts::SIG_SCHEME_ED25519;
 use crate::traits::client_auth::{ClientAuth, ClientAuthError, ClientSignature};
 
@@ -38,6 +42,7 @@ use crate::traits::client_auth::{ClientAuth, ClientAuthError, ClientSignature};
 // import when both features are on.
 #[cfg(feature = "ecdsa")]
 use {
+    super::crypto_hal_sign::der_ecdsa_sig,
     crate::bigint::{EcdsaP256Bn, EcdsaP256CtBn, EcdsaP384Bn, EcdsaP384CtBn},
     crate::consts::{SIG_SCHEME_ECDSA_P256, SIG_SCHEME_ECDSA_P384},
     hmac::Hmac,
@@ -66,17 +71,19 @@ type P384Signer = PrehashSigningKey<P384, EcdsaP384CtBn, EcdsaP384Bn, Hmac<Ecdsa
 /// Ed25519 client authenticator: a seed-derived signing key (long-term
 /// secret wiped on drop inside [`SigningKey`]) paired with the leaf
 /// certificate it authenticates.
+#[cfg(feature = "ed25519")]
 pub struct Ed25519ClientAuth<'a> {
     signing_key: SigningKey<Bn>,
     cert_der: &'a [u8],
 }
 
+#[cfg(feature = "ed25519")]
 impl<'a> Ed25519ClientAuth<'a> {
     /// Build from a 32-byte Ed25519 seed (RFC 8032 §5.1.5) and the DER leaf
     /// certifying the matching public key. The seed is expanded into the key
     /// and not retained; zeroize the caller's copy after this returns.
     pub fn from_seed(seed: &[u8; 32], cert_der: &'a [u8]) -> Result<Self, ClientAuthError> {
-        let signing_key = SigningKey::<Bn>::from_seed(seed).map_err(|_| ClientAuthError)?;
+        let signing_key = SigningKey::<Bn>::from_seed(seed).map_err(|_| ClientAuthError::Signer)?;
         Ok(Self {
             signing_key,
             cert_der,
@@ -90,7 +97,8 @@ impl<'a> Ed25519ClientAuth<'a> {
     }
 }
 
-impl<R: TryCryptoRng + ?Sized> ClientAuth<R> for Ed25519ClientAuth<'_> {
+#[cfg(feature = "ed25519")]
+impl<R: TryCryptoRng + ?Sized, H: ?Sized> ClientAuth<R, H> for Ed25519ClientAuth<'_> {
     fn cert_der(&self) -> &[u8] {
         self.cert_der
     }
@@ -103,24 +111,36 @@ impl<R: TryCryptoRng + ?Sized> ClientAuth<R> for Ed25519ClientAuth<'_> {
     // hedge and the scalar/coordinate blinding; output is non-deterministic.
     // Off: plain deterministic RFC 8032. Either way a standard signature.
     #[cfg(feature = "blinding")]
-    fn sign(&self, content: &[u8], rng: &mut R) -> Result<ClientSignature, ClientAuthError> {
+    fn sign(
+        &self,
+        _machine: &mut H,
+        content: &[u8],
+        rng: &mut R,
+    ) -> Result<ClientSignature, ClientAuthError> {
         let sig = self
             .signing_key
             .try_sign_with_rng(rng, content)
-            .map_err(|_| ClientAuthError)?;
+            .map_err(|_| ClientAuthError::Signer)?;
         let mut out = ClientSignature::new();
-        out.extend_from_slice(&sig).map_err(|_| ClientAuthError)?;
+        out.extend_from_slice(&sig)
+            .map_err(|_| ClientAuthError::Signer)?;
         Ok(out)
     }
 
     #[cfg(not(feature = "blinding"))]
-    fn sign(&self, content: &[u8], _rng: &mut R) -> Result<ClientSignature, ClientAuthError> {
+    fn sign(
+        &self,
+        _machine: &mut H,
+        content: &[u8],
+        _rng: &mut R,
+    ) -> Result<ClientSignature, ClientAuthError> {
         let sig = self
             .signing_key
             .try_sign(content)
-            .map_err(|_| ClientAuthError)?;
+            .map_err(|_| ClientAuthError::Signer)?;
         let mut out = ClientSignature::new();
-        out.extend_from_slice(&sig).map_err(|_| ClientAuthError)?;
+        out.extend_from_slice(&sig)
+            .map_err(|_| ClientAuthError::Signer)?;
         Ok(out)
     }
 }
@@ -166,13 +186,14 @@ impl<'a> RsaClientAuth<'a> {
             || (cfg!(feature = "rsa-3072") && n.len() == 384)
             || (cfg!(feature = "rsa-4096") && n.len() == 512);
         if !width_ok || d.is_empty() || d.len() > n.len() {
-            return Err(ClientAuthError);
+            return Err(ClientAuthError::Signer);
         }
-        let pubkey = public_key_ct_from_be_bytes::<SignBn>(n, e).map_err(|_| ClientAuthError)?;
+        let pubkey =
+            public_key_ct_from_be_bytes::<SignBn>(n, e).map_err(|_| ClientAuthError::Signer)?;
         // A `d` shorter than the modulus is legitimate (DER strips leading zero
         // bytes off INTEGERs); `try_from_be_bytes_vartime` zero-extends it.
         let d = <SignBn as FixedWidthUnsignedInt>::try_from_be_bytes_vartime(d)
-            .map_err(|_| ClientAuthError)?;
+            .map_err(|_| ClientAuthError::Signer)?;
         let priv_key = GenericPrivateKey::from_public_and_d(pubkey, d);
         Ok(Self {
             // TLS 1.3 §4.2.3: rsa_pss_rsae_sha256 requires saltLen == hashLen.
@@ -183,7 +204,7 @@ impl<'a> RsaClientAuth<'a> {
 }
 
 #[cfg(feature = "rsa")]
-impl<R: TryCryptoRng + ?Sized> ClientAuth<R> for RsaClientAuth<'_> {
+impl<R: TryCryptoRng + ?Sized, H: ?Sized> ClientAuth<R, H> for RsaClientAuth<'_> {
     fn cert_der(&self) -> &[u8] {
         self.cert_der
     }
@@ -192,7 +213,12 @@ impl<R: TryCryptoRng + ?Sized> ClientAuth<R> for RsaClientAuth<'_> {
         SIG_SCHEME_RSA_PSS_RSAE_SHA256
     }
 
-    fn sign(&self, content: &[u8], rng: &mut R) -> Result<ClientSignature, ClientAuthError> {
+    fn sign(
+        &self,
+        _machine: &mut H,
+        content: &[u8],
+        rng: &mut R,
+    ) -> Result<ClientSignature, ClientAuthError> {
         let prehash = Sha256::digest(content);
         // EM scratch + signature output; both public once released, no wipe.
         // `salt` is the 32-byte PSS salt (saltLen == hashLen), drawn from `rng`
@@ -206,17 +232,18 @@ impl<R: TryCryptoRng + ?Sized> ClientAuth<R> for RsaClientAuth<'_> {
         let sig_slice = self
             .signing_key
             .try_sign_prehash_with_rng_into(rng, &prehash, &mut em, &mut sig, &mut salt)
-            .map_err(|_| ClientAuthError)?;
+            .map_err(|_| ClientAuthError::Signer)?;
         #[cfg(not(feature = "blinding"))]
         let sig_slice = {
-            rng.try_fill_bytes(&mut salt).map_err(|_| ClientAuthError)?;
+            rng.try_fill_bytes(&mut salt)
+                .map_err(|_| ClientAuthError::Rng)?;
             self.signing_key
                 .try_sign_prehash_with_salt_into(&prehash, &salt, &mut em, &mut sig)
-                .map_err(|_| ClientAuthError)?
+                .map_err(|_| ClientAuthError::Signer)?
         };
         let mut out = ClientSignature::new();
         out.extend_from_slice(sig_slice)
-            .map_err(|_| ClientAuthError)?;
+            .map_err(|_| ClientAuthError::Signer)?;
         Ok(out)
     }
 }
@@ -250,7 +277,7 @@ impl<'a> EcdsaClientAuth<'a> {
         scalar: &[u8; 32],
         cert_der: &'a [u8],
     ) -> Result<Self, ClientAuthError> {
-        let key = P256Signer::from_bytes(scalar).ok_or(ClientAuthError)?;
+        let key = P256Signer::from_bytes(scalar).ok_or(ClientAuthError::Signer)?;
         Ok(Self(EcdsaKey::P256 { key, cert_der }))
     }
 
@@ -259,7 +286,7 @@ impl<'a> EcdsaClientAuth<'a> {
         scalar: &[u8; 48],
         cert_der: &'a [u8],
     ) -> Result<Self, ClientAuthError> {
-        let key = P384Signer::from_bytes(scalar).ok_or(ClientAuthError)?;
+        let key = P384Signer::from_bytes(scalar).ok_or(ClientAuthError::Signer)?;
         Ok(Self(EcdsaKey::P384 { key, cert_der }))
     }
 
@@ -271,47 +298,16 @@ impl<'a> EcdsaClientAuth<'a> {
             EcdsaKey::P256 { key, .. } => key.verifying_key_sec1(out),
             EcdsaKey::P384 { key, .. } => key.verifying_key_sec1(out),
         };
-        if ok { Ok(()) } else { Err(ClientAuthError) }
+        if ok {
+            Ok(())
+        } else {
+            Err(ClientAuthError::Signer)
+        }
     }
 }
 
-/// Append `bytes` (a big-endian scalar half) as a minimal DER INTEGER.
 #[cfg(feature = "ecdsa")]
-fn der_int(bytes: &[u8], out: &mut ClientSignature) -> Result<(), ClientAuthError> {
-    let mut v = bytes;
-    while v.len() > 1 && v[0] == 0 {
-        v = &v[1..];
-    }
-    // A leading 0x80+ byte reads as a negative INTEGER; prepend 0x00 to keep it
-    // positive, per DER.
-    let pad = v[0] & 0x80 != 0;
-    out.push(0x02).map_err(|_| ClientAuthError)?;
-    out.push((v.len() + pad as usize) as u8)
-        .map_err(|_| ClientAuthError)?;
-    if pad {
-        out.push(0x00).map_err(|_| ClientAuthError)?;
-    }
-    out.extend_from_slice(v).map_err(|_| ClientAuthError)?;
-    Ok(())
-}
-
-/// DER `ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }` from the P1363
-/// halves. P-256/P-384 bodies stay < 128 bytes, so the SEQUENCE length is one
-/// byte.
-#[cfg(feature = "ecdsa")]
-fn der_ecdsa_sig(r: &[u8], s: &[u8]) -> Result<ClientSignature, ClientAuthError> {
-    let mut body = ClientSignature::new();
-    der_int(r, &mut body)?;
-    der_int(s, &mut body)?;
-    let mut out = ClientSignature::new();
-    out.push(0x30).map_err(|_| ClientAuthError)?;
-    out.push(body.len() as u8).map_err(|_| ClientAuthError)?;
-    out.extend_from_slice(&body).map_err(|_| ClientAuthError)?;
-    Ok(out)
-}
-
-#[cfg(feature = "ecdsa")]
-impl<R: TryCryptoRng + ?Sized> ClientAuth<R> for EcdsaClientAuth<'_> {
+impl<R: TryCryptoRng + ?Sized, H: ?Sized> ClientAuth<R, H> for EcdsaClientAuth<'_> {
     fn cert_der(&self) -> &[u8] {
         match &self.0 {
             EcdsaKey::P256 { cert_der, .. } | EcdsaKey::P384 { cert_der, .. } => cert_der,
@@ -329,13 +325,18 @@ impl<R: TryCryptoRng + ?Sized> ClientAuth<R> for EcdsaClientAuth<'_> {
     // width and re-encode as the DER `ECDSA-Sig-Value` TLS wants. `blinding` on
     // hedges the nonce from `rng`; off is plain deterministic RFC 6979.
     #[cfg(feature = "blinding")]
-    fn sign(&self, content: &[u8], rng: &mut R) -> Result<ClientSignature, ClientAuthError> {
+    fn sign(
+        &self,
+        _machine: &mut H,
+        content: &[u8],
+        rng: &mut R,
+    ) -> Result<ClientSignature, ClientAuthError> {
         match &self.0 {
             EcdsaKey::P256 { key, .. } => {
                 let digest = EcdsaSha256::digest(content);
                 let sig = key
                     .sign_prehash_with_rng(rng, digest.as_slice())
-                    .map_err(|_| ClientAuthError)?;
+                    .map_err(|_| ClientAuthError::Signer)?;
                 let (r, s) = sig.split_at(32);
                 der_ecdsa_sig(r, s)
             }
@@ -343,7 +344,7 @@ impl<R: TryCryptoRng + ?Sized> ClientAuth<R> for EcdsaClientAuth<'_> {
                 let digest = EcdsaSha384::digest(content);
                 let sig = key
                     .sign_prehash_with_rng(rng, digest.as_slice())
-                    .map_err(|_| ClientAuthError)?;
+                    .map_err(|_| ClientAuthError::Signer)?;
                 let (r, s) = sig.split_at(48);
                 der_ecdsa_sig(r, s)
             }
@@ -351,13 +352,18 @@ impl<R: TryCryptoRng + ?Sized> ClientAuth<R> for EcdsaClientAuth<'_> {
     }
 
     #[cfg(not(feature = "blinding"))]
-    fn sign(&self, content: &[u8], _rng: &mut R) -> Result<ClientSignature, ClientAuthError> {
+    fn sign(
+        &self,
+        _machine: &mut H,
+        content: &[u8],
+        _rng: &mut R,
+    ) -> Result<ClientSignature, ClientAuthError> {
         match &self.0 {
             EcdsaKey::P256 { key, .. } => {
                 let digest = EcdsaSha256::digest(content);
                 let sig = key
                     .sign_prehash(digest.as_slice())
-                    .map_err(|_| ClientAuthError)?;
+                    .map_err(|_| ClientAuthError::Signer)?;
                 let (r, s) = sig.split_at(32);
                 der_ecdsa_sig(r, s)
             }
@@ -365,7 +371,7 @@ impl<R: TryCryptoRng + ?Sized> ClientAuth<R> for EcdsaClientAuth<'_> {
                 let digest = EcdsaSha384::digest(content);
                 let sig = key
                     .sign_prehash(digest.as_slice())
-                    .map_err(|_| ClientAuthError)?;
+                    .map_err(|_| ClientAuthError::Signer)?;
                 let (r, s) = sig.split_at(48);
                 der_ecdsa_sig(r, s)
             }
@@ -404,7 +410,7 @@ mod ecdsa_sign_tests {
         let auth = EcdsaClientAuth::p256_from_scalar(&[0x11u8; 32], b"leaf-der").unwrap();
         let mut pk = [0u8; 65];
         auth.public_key_sec1(&mut pk).unwrap();
-        let der = auth.sign(CONTENT, &mut FixedRng(0x42)).unwrap();
+        let der = auth.sign(&mut (), CONTENT, &mut FixedRng(0x42)).unwrap();
         let prehash = EcdsaSha256::digest(CONTENT);
         assert!(verify_p256(&pk, prehash.as_slice(), &der).is_ok());
         // A signature over one content must not verify against another's digest.
@@ -417,7 +423,7 @@ mod ecdsa_sign_tests {
         let auth = EcdsaClientAuth::p384_from_scalar(&[0x22u8; 48], b"leaf-der").unwrap();
         let mut pk = [0u8; 97];
         auth.public_key_sec1(&mut pk).unwrap();
-        let der = auth.sign(CONTENT, &mut FixedRng(0x42)).unwrap();
+        let der = auth.sign(&mut (), CONTENT, &mut FixedRng(0x42)).unwrap();
         let prehash = EcdsaSha384::digest(CONTENT);
         assert!(verify_p384(&pk, prehash.as_slice(), &der).is_ok());
     }
@@ -425,12 +431,15 @@ mod ecdsa_sign_tests {
     #[test]
     fn scheme_and_hedged_nonce() {
         let auth = EcdsaClientAuth::p256_from_scalar(&[0x11u8; 32], b"c").unwrap();
-        assert_eq!(ClientAuth::<FixedRng>::scheme(&auth), SIG_SCHEME_ECDSA_P256);
+        assert_eq!(
+            ClientAuth::<FixedRng, ()>::scheme(&auth),
+            SIG_SCHEME_ECDSA_P256
+        );
         let mut pk = [0u8; 65];
         auth.public_key_sec1(&mut pk).unwrap();
         let prehash = EcdsaSha256::digest(CONTENT);
-        let a = auth.sign(CONTENT, &mut FixedRng(0x01)).unwrap();
-        let b = auth.sign(CONTENT, &mut FixedRng(0x02)).unwrap();
+        let a = auth.sign(&mut (), CONTENT, &mut FixedRng(0x01)).unwrap();
+        let b = auth.sign(&mut (), CONTENT, &mut FixedRng(0x02)).unwrap();
         // `blinding` hedges the nonce (RFC 6979 §3.6): distinct rng → distinct
         // signatures. Off, it's plain deterministic RFC 6979 — rng-independent.
         #[cfg(feature = "blinding")]

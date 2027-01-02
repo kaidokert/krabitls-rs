@@ -11,7 +11,7 @@
 #[repr(align(4))]
 pub enum ServerPubkey<'a> {
     Ed25519([u8; 32], core::marker::PhantomData<&'a ()>),
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "rsa-certs")]
     Rsa {
         modulus: &'a [u8],
         exponent: u32,
@@ -19,10 +19,10 @@ pub enum ServerPubkey<'a> {
     #[cfg(feature = "mldsa")]
     MlDsa(&'a [u8]),
     /// 65-byte SEC1 uncompressed point.
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "ecdsa-certs")]
     EcdsaP256(&'a [u8]),
     /// 97-byte SEC1 uncompressed point.
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "ecdsa-certs")]
     EcdsaP384(&'a [u8]),
 }
 
@@ -40,7 +40,7 @@ pub struct CertChainView<'chain, 'src: 'chain> {
 
 /// RSA key material handed to [`VerifierKeyMaterial::matches`] for the
 /// SPKI cross-check that follows a successful strategy verdict.
-#[cfg(feature = "rsa")]
+#[cfg(feature = "rsa-certs")]
 #[derive(Debug, Clone, Copy)]
 pub struct RsaKeyMaterial<'a> {
     pub modulus: &'a [u8],
@@ -62,17 +62,19 @@ pub trait VerifierKeyMaterial<K> {
     fn matches(&self, candidate: K) -> subtle::Choice;
 }
 
+use crate::traits::Machine;
 use crate::traits::cert::{CertParseError, CertParser, CertView};
 #[cfg(feature = "cert-der")]
 use crate::traits::time::TimeSource;
 #[cfg(feature = "mldsa")]
 use crate::traits::verify_provider::MlDsa;
-#[cfg(feature = "rsa")]
+#[cfg(feature = "rsa-certs")]
 use crate::traits::verify_provider::Rsa;
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "ecdsa-certs")]
 use crate::traits::verify_provider::{EcdsaP256, EcdsaP384};
-use crate::traits::verify_provider::{Ed25519, SigVerifierProvider, VerifierBackend};
-use signature::Verifier;
+use crate::traits::verify_provider::{
+    Ed25519, SigVerifierProvider, VerifierBackend, VerifiesOn, VerifyError, VerifyOn,
+};
 
 /// Prepared verifier the strategy hands back for the TLS stack to use in
 /// CertificateVerify. Every algorithm holds the backend's prepared verifier for
@@ -84,13 +86,13 @@ use signature::Verifier;
 #[allow(clippy::large_enum_variant)]
 pub enum PreparedVerifier<P: VerifierBackend> {
     Ed25519(<P as SigVerifierProvider<Ed25519>>::Verifier),
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "rsa-certs")]
     Rsa(<P as SigVerifierProvider<Rsa>>::Verifier),
     #[cfg(feature = "mldsa")]
     MlDsa(<P as SigVerifierProvider<MlDsa>>::Verifier),
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "ecdsa-certs")]
     EcdsaP256(<P as SigVerifierProvider<EcdsaP256>>::Verifier),
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "ecdsa-certs")]
     EcdsaP384(<P as SigVerifierProvider<EcdsaP384>>::Verifier),
 }
 
@@ -103,12 +105,12 @@ impl<P: VerifierBackend> PreparedVerifier<P> {
     /// runs this after the strategy returns — a lying strategy can't sneak in
     /// a verifier built from non-chain bytes. Algorithm mismatch (rsa / mldsa
     /// / ecdsa builds) returns `Choice::from(0)`. Under
-    /// `not(any(feature = "rsa", feature = "mldsa", feature = "ecdsa"))` the
+    /// `not(any(feature = "rsa-certs", feature = "mldsa", feature = "ecdsa-certs"))` the
     /// leaf match is exhaustive (Ed25519 only), so no catch-all is needed.
     pub fn matches_cert(&self, view: &CertView<'_>) -> subtle::Choice {
         match (self, view) {
             (Self::Ed25519(v), CertView::Ed25519 { pubkey, .. }) => v.matches(**pubkey),
-            #[cfg(feature = "rsa")]
+            #[cfg(feature = "rsa-certs")]
             (
                 Self::Rsa(v),
                 CertView::Rsa {
@@ -120,21 +122,21 @@ impl<P: VerifierBackend> PreparedVerifier<P> {
             }),
             #[cfg(feature = "mldsa")]
             (Self::MlDsa(v), CertView::MlDsa { pubkey, .. }) => v.matches(MlDsaKeyMaterial(pubkey)),
-            #[cfg(feature = "ecdsa")]
+            #[cfg(feature = "ecdsa-certs")]
             (Self::EcdsaP256(v), CertView::EcdsaP256 { pubkey, .. }) => {
                 match <[u8; 65]>::try_from(*pubkey) {
                     Ok(pk) => v.matches(pk),
                     Err(_) => subtle::Choice::from(0),
                 }
             }
-            #[cfg(feature = "ecdsa")]
+            #[cfg(feature = "ecdsa-certs")]
             (Self::EcdsaP384(v), CertView::EcdsaP384 { pubkey, .. }) => {
                 match <[u8; 97]>::try_from(*pubkey) {
                     Ok(pk) => v.matches(pk),
                     Err(_) => subtle::Choice::from(0),
                 }
             }
-            #[cfg(any(feature = "rsa", feature = "mldsa", feature = "ecdsa"))]
+            #[cfg(any(feature = "rsa-certs", feature = "mldsa", feature = "ecdsa-certs"))]
             _ => subtle::Choice::from(0),
         }
     }
@@ -168,11 +170,17 @@ pub trait VerifyStrategy<P: VerifierBackend> {
     /// Inspect `chain` and decide whether to accept it. On Ok, write the
     /// leaf's prepared verifier into `slot` and return a [`Trusted`]
     /// borrowing from it.
-    fn verify_chain<'chain, 'src, 'slot>(
+    ///
+    /// `machine` is the connection's, for a backend that verifies on it.
+    fn verify_chain<'chain, 'src, 'slot, H>(
         &self,
+        machine: &mut H,
         chain: CertChainView<'chain, 'src>,
         slot: &'slot mut Option<PreparedVerifier<P>>,
-    ) -> Result<Trusted<'slot, P>, Self::Error>;
+    ) -> Result<Trusted<'slot, P>, Self::Error>
+    where
+        H: Machine,
+        P: VerifiesOn<H>;
 }
 
 /// The safe path: answer "do I accept this chain" and let
@@ -210,7 +218,14 @@ pub trait TrustRootDecision<P: VerifierBackend> {
     ///
     /// Cert time-validity is NOT decided here: it's a separate `Clock` slot
     /// owned by `SafeStrategy`.
-    fn accept_chain<'src>(&self, chain: &[CertView<'src>]) -> Result<(), Self::Error>;
+    fn accept_chain<'src, H>(
+        &self,
+        machine: &mut H,
+        chain: &[CertView<'src>],
+    ) -> Result<(), Self::Error>
+    where
+        H: Machine,
+        P: VerifiesOn<H>;
 }
 
 /// Cert time-validity check folded into the strategy as a type-level slot.
@@ -292,18 +307,20 @@ pub enum SafeStrategyError<TE> {
     EmptyChain,
     #[error("per-link signature did not verify")]
     LinkSignatureInvalid,
+    #[error("the machine failed while verifying a link")]
+    Machine,
     #[error("Ed25519 verifier construction failed for the leaf")]
     Ed25519VerifierInvalid,
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "rsa-certs")]
     #[error("intermediate cert outer signatureAlgorithm not recognized")]
     UnknownLinkSigAlg,
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "rsa-certs")]
     #[error("RSA verifier construction failed for intermediate cert")]
     RsaVerifierInvalid,
     #[cfg(feature = "mldsa")]
     #[error("ML-DSA verifier construction failed (bad public-key length)")]
     MlDsaVerifierInvalid,
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "ecdsa-certs")]
     #[error("ECDSA verifier construction failed (bad SEC1 point length)")]
     EcdsaVerifierInvalid,
     /// Trust-root decision returned an error.
@@ -327,11 +344,16 @@ where
 {
     type Error = SafeStrategyError<T::Error>;
 
-    fn verify_chain<'chain, 'src, 'slot>(
+    fn verify_chain<'chain, 'src, 'slot, H>(
         &self,
+        machine: &mut H,
         chain: CertChainView<'chain, 'src>,
         slot: &'slot mut Option<PreparedVerifier<P>>,
-    ) -> Result<Trusted<'slot, P>, Self::Error> {
+    ) -> Result<Trusted<'slot, P>, Self::Error>
+    where
+        H: Machine,
+        P: VerifiesOn<H>,
+    {
         // Reject empty chains up front. Without this guard a permissive
         // `TrustRootDecision::accept_chain(&[])` would let the `&views[0]`
         // access below panic.
@@ -367,12 +389,12 @@ where
 
         if !leaf_only {
             for i in 0..views.len().saturating_sub(1) {
-                verify_link::<P>(&views[i], &views[i + 1])?;
+                verify_link::<H, P>(machine, &views[i], &views[i + 1])?;
             }
         }
 
         self.decision
-            .accept_chain(&views)
+            .accept_chain(machine, &views)
             .map_err(SafeStrategyError::Decision)?;
 
         // Validity mirrors the parse/link scope: leaf-only when anchored at the
@@ -401,11 +423,11 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrepareLeafErr {
     Ed25519,
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "rsa-certs")]
     Rsa,
     #[cfg(feature = "mldsa")]
     MlDsa,
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "ecdsa-certs")]
     Ecdsa,
 }
 
@@ -413,11 +435,11 @@ impl<TE> From<PrepareLeafErr> for SafeStrategyError<TE> {
     fn from(e: PrepareLeafErr) -> Self {
         match e {
             PrepareLeafErr::Ed25519 => SafeStrategyError::Ed25519VerifierInvalid,
-            #[cfg(feature = "rsa")]
+            #[cfg(feature = "rsa-certs")]
             PrepareLeafErr::Rsa => SafeStrategyError::RsaVerifierInvalid,
             #[cfg(feature = "mldsa")]
             PrepareLeafErr::MlDsa => SafeStrategyError::MlDsaVerifierInvalid,
-            #[cfg(feature = "ecdsa")]
+            #[cfg(feature = "ecdsa-certs")]
             PrepareLeafErr::Ecdsa => SafeStrategyError::EcdsaVerifierInvalid,
         }
     }
@@ -435,7 +457,7 @@ where
             <P as SigVerifierProvider<Ed25519>>::prepare(pubkey)
                 .map_err(|_| PrepareLeafErr::Ed25519)?,
         ),
-        #[cfg(feature = "rsa")]
+        #[cfg(feature = "rsa-certs")]
         CertView::Rsa {
             modulus, exponent, ..
         } => PreparedVerifier::Rsa(
@@ -450,7 +472,7 @@ where
             <P as SigVerifierProvider<MlDsa>>::prepare(pubkey)
                 .map_err(|_| PrepareLeafErr::MlDsa)?,
         ),
-        #[cfg(feature = "ecdsa")]
+        #[cfg(feature = "ecdsa-certs")]
         CertView::EcdsaP256 { pubkey, .. } => {
             let pk: [u8; 65] = (*pubkey).try_into().map_err(|_| PrepareLeafErr::Ecdsa)?;
             PreparedVerifier::EcdsaP256(
@@ -458,7 +480,7 @@ where
                     .map_err(|_| PrepareLeafErr::Ecdsa)?,
             )
         }
-        #[cfg(feature = "ecdsa")]
+        #[cfg(feature = "ecdsa-certs")]
         CertView::EcdsaP384 { pubkey, .. } => {
             let pk: [u8; 97] = (*pubkey).try_into().map_err(|_| PrepareLeafErr::Ecdsa)?;
             PreparedVerifier::EcdsaP384(
@@ -473,21 +495,32 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LinkErr {
     LinkSignatureInvalid,
-    #[cfg(feature = "rsa")]
+    Machine,
+    #[cfg(feature = "rsa-certs")]
     UnknownLinkSigAlg,
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "rsa-certs")]
     RsaVerifierInvalid,
     #[cfg(feature = "mldsa")]
     MlDsaVerifierInvalid,
+}
+
+impl From<VerifyError> for LinkErr {
+    fn from(e: VerifyError) -> Self {
+        match e {
+            VerifyError::BadSignature => LinkErr::LinkSignatureInvalid,
+            VerifyError::Machine => LinkErr::Machine,
+        }
+    }
 }
 
 impl<TE> From<LinkErr> for SafeStrategyError<TE> {
     fn from(e: LinkErr) -> Self {
         match e {
             LinkErr::LinkSignatureInvalid => SafeStrategyError::LinkSignatureInvalid,
-            #[cfg(feature = "rsa")]
+            LinkErr::Machine => SafeStrategyError::Machine,
+            #[cfg(feature = "rsa-certs")]
             LinkErr::UnknownLinkSigAlg => SafeStrategyError::UnknownLinkSigAlg,
-            #[cfg(feature = "rsa")]
+            #[cfg(feature = "rsa-certs")]
             LinkErr::RsaVerifierInvalid => SafeStrategyError::RsaVerifierInvalid,
             #[cfg(feature = "mldsa")]
             LinkErr::MlDsaVerifierInvalid => SafeStrategyError::MlDsaVerifierInvalid,
@@ -498,19 +531,24 @@ impl<TE> From<LinkErr> for SafeStrategyError<TE> {
 /// Verify `child`'s outer signature against `parent`'s public key. `parent` is
 /// any parsed cert — a chain entry or a `PinnedRoots` stored anchor parsed from
 /// flash — the dispatch is on `parent`'s key family, nothing is bound to "self".
-pub(crate) fn verify_link<P>(child: &CertView<'_>, parent: &CertView<'_>) -> Result<(), LinkErr>
+pub(crate) fn verify_link<H, P>(
+    machine: &mut H,
+    child: &CertView<'_>,
+    parent: &CertView<'_>,
+) -> Result<(), LinkErr>
 where
-    P: VerifierBackend,
+    H: Machine,
+    P: VerifiesOn<H>,
 {
     let (child_tbs, child_sig): (&[u8], &[u8]) = match child {
         CertView::Ed25519 { tbs, signature, .. } => (*tbs, &signature[..]),
-        #[cfg(feature = "rsa")]
+        #[cfg(feature = "rsa-certs")]
         CertView::Rsa { tbs, signature, .. } => (*tbs, *signature),
         #[cfg(feature = "mldsa")]
         CertView::MlDsa { tbs, signature, .. } => (*tbs, *signature),
-        #[cfg(feature = "ecdsa")]
+        #[cfg(feature = "ecdsa-certs")]
         CertView::EcdsaP256 { tbs, signature, .. } => (*tbs, *signature),
-        #[cfg(feature = "ecdsa")]
+        #[cfg(feature = "ecdsa-certs")]
         CertView::EcdsaP384 { tbs, signature, .. } => (*tbs, *signature),
     };
     match parent {
@@ -520,8 +558,7 @@ where
             let sig: &[u8; 64] = child_sig
                 .try_into()
                 .map_err(|_| LinkErr::LinkSignatureInvalid)?;
-            v.verify(child_tbs, sig)
-                .map_err(|_| LinkErr::LinkSignatureInvalid)
+            Ok(v.verify_on(machine, child_tbs, sig)?)
         }
         #[cfg(feature = "mldsa")]
         CertView::MlDsa { pubkey, .. } => {
@@ -529,13 +566,13 @@ where
             // context — no padding/hash discriminator to classify (unlike RSA).
             let v = <P as SigVerifierProvider<MlDsa>>::prepare(pubkey)
                 .map_err(|_| LinkErr::MlDsaVerifierInvalid)?;
-            v.verify(
+            Ok(v.verify_on(
+                machine,
                 child_tbs,
                 &crate::backends::mldsa_verify::MlDsaSig(child_sig),
-            )
-            .map_err(|_| LinkErr::LinkSignatureInvalid)
+            )?)
         }
-        #[cfg(feature = "rsa")]
+        #[cfg(feature = "rsa-certs")]
         CertView::Rsa {
             modulus, exponent, ..
         } => {
@@ -546,7 +583,7 @@ where
                 CertView::Rsa { outer_sig_alg, .. } => {
                     outer_sig_alg.ok_or(LinkErr::UnknownLinkSigAlg)?
                 }
-                #[cfg(feature = "ecdsa")]
+                #[cfg(feature = "ecdsa-certs")]
                 CertView::EcdsaP256 { outer_sig_alg, .. }
                 | CertView::EcdsaP384 { outer_sig_alg, .. } => {
                     outer_sig_alg.ok_or(LinkErr::UnknownLinkSigAlg)?
@@ -558,44 +595,44 @@ where
                 exponent: *exponent,
             })
             .map_err(|_| LinkErr::RsaVerifierInvalid)?;
-            v.verify(
+            Ok(v.verify_on(
+                machine,
                 child_tbs,
-                &crate::backends::rsa_verify::RsaSig {
+                &crate::backends::rsa_sig::RsaSig {
                     scheme: alg,
                     bytes: child_sig,
                 },
-            )
-            .map_err(|_| LinkErr::LinkSignatureInvalid)
+            )?)
         }
         // ECDSA cert outer sigs carry no padding/hash discriminator in the
         // CertView; the issuer's curve fixes the conventional hash pairing
         // (P-256↔SHA-256, P-384↔SHA-384), matching real CA chains. A cert
         // signed under a non-conventional hash fails closed here.
-        #[cfg(feature = "ecdsa")]
+        #[cfg(feature = "ecdsa-certs")]
         CertView::EcdsaP256 { pubkey, .. } => {
             let pk: [u8; 65] = (*pubkey)
                 .try_into()
                 .map_err(|_| LinkErr::LinkSignatureInvalid)?;
             let v = <P as SigVerifierProvider<EcdsaP256>>::prepare(&pk)
                 .map_err(|_| LinkErr::LinkSignatureInvalid)?;
-            v.verify(
+            Ok(v.verify_on(
+                machine,
                 child_tbs,
-                &crate::backends::ecdsa_verify::EcdsaDerSig(child_sig),
-            )
-            .map_err(|_| LinkErr::LinkSignatureInvalid)
+                &crate::backends::ecdsa_sig::EcdsaDerSig(child_sig),
+            )?)
         }
-        #[cfg(feature = "ecdsa")]
+        #[cfg(feature = "ecdsa-certs")]
         CertView::EcdsaP384 { pubkey, .. } => {
             let pk: [u8; 97] = (*pubkey)
                 .try_into()
                 .map_err(|_| LinkErr::LinkSignatureInvalid)?;
             let v = <P as SigVerifierProvider<EcdsaP384>>::prepare(&pk)
                 .map_err(|_| LinkErr::LinkSignatureInvalid)?;
-            v.verify(
+            Ok(v.verify_on(
+                machine,
                 child_tbs,
-                &crate::backends::ecdsa_verify::EcdsaDerSig(child_sig),
-            )
-            .map_err(|_| LinkErr::LinkSignatureInvalid)
+                &crate::backends::ecdsa_sig::EcdsaDerSig(child_sig),
+            )?)
         }
     }
 }
@@ -610,11 +647,11 @@ mod tests {
         pub(crate) fn as_ed25519(&self) -> Option<[u8; 32]> {
             match self {
                 ServerPubkey::Ed25519(pk, _) => Some(*pk),
-                #[cfg(feature = "rsa")]
+                #[cfg(feature = "rsa-certs")]
                 ServerPubkey::Rsa { .. } => None,
                 #[cfg(feature = "mldsa")]
                 ServerPubkey::MlDsa(_) => None,
-                #[cfg(feature = "ecdsa")]
+                #[cfg(feature = "ecdsa-certs")]
                 ServerPubkey::EcdsaP256(_) | ServerPubkey::EcdsaP384(_) => None,
             }
         }
@@ -639,11 +676,16 @@ mod tests {
     impl VerifyStrategy<RustCrypto> for ProduceEd25519 {
         type Error = ProduceErr;
 
-        fn verify_chain<'chain, 'src, 'slot>(
+        fn verify_chain<'chain, 'src, 'slot, H>(
             &self,
+            _: &mut H,
             chain: CertChainView<'chain, 'src>,
             slot: &'slot mut Option<PreparedVerifier<RustCrypto>>,
-        ) -> Result<Trusted<'slot, RustCrypto>, ProduceErr> {
+        ) -> Result<Trusted<'slot, RustCrypto>, ProduceErr>
+        where
+            H: Machine,
+            RustCrypto: VerifiesOn<H>,
+        {
             if chain.certs.len() != 1 {
                 return Err(ProduceErr);
             }
@@ -732,7 +774,7 @@ mod tests {
         let mut slot: Option<PreparedVerifier<RustCrypto>> = None;
 
         let trusted = strategy
-            .verify_chain(view, &mut slot)
+            .verify_chain(&mut RustCrypto, view, &mut slot)
             .expect("strategy accepts");
 
         let cert = make_view(&LEAF_PUBKEY);
@@ -752,7 +794,7 @@ mod tests {
         let mut slot: Option<PreparedVerifier<RustCrypto>> = None;
 
         let trusted = strategy
-            .verify_chain(view, &mut slot)
+            .verify_chain(&mut RustCrypto, view, &mut slot)
             .expect("strategy returns");
 
         let real_leaf = make_view(&LEAF_PUBKEY);
@@ -771,7 +813,7 @@ mod tests {
         };
         let mut slot: Option<PreparedVerifier<RustCrypto>> = None;
 
-        let result = strategy.verify_chain(view, &mut slot);
+        let result = strategy.verify_chain(&mut RustCrypto, view, &mut slot);
         match result {
             Err(ProduceErr) => {}
             Ok(_) => panic!("strategy should reject 2-cert chain"),
@@ -780,8 +822,9 @@ mod tests {
 
     #[cfg(feature = "ecdsa")]
     mod ecdsa_links {
-        use super::super::{LinkErr, verify_link};
+        use super::super::{LinkErr, SafeStrategyError, verify_link};
         use crate::backends::{DerCert, RustCrypto};
+        use crate::test_machine::MachineFaults;
         use crate::traits::CertParser;
         use crate::traits::verify_provider::WithoutP384;
 
@@ -794,12 +837,20 @@ mod tests {
             // A self-signed cert is its own issuer; exercises the EcdsaP384
             // SPKI parse + the conventional P-384 ↔ SHA-384 outer-sig pairing.
             let leaf = DerCert::parse(&P384_SELF_SIGNED).expect("parse P-384 self-signed leaf");
-            assert!(verify_link::<RustCrypto>(&leaf, &leaf).is_ok());
+            assert!(verify_link::<_, RustCrypto>(&mut RustCrypto, &leaf, &leaf).is_ok());
             // A backend without P-384 still parses the cert and refuses the link.
             assert!(matches!(
-                verify_link::<WithoutP384<RustCrypto>>(&leaf, &leaf),
+                verify_link::<_, WithoutP384<RustCrypto>>(&mut RustCrypto, &leaf, &leaf),
                 Err(LinkErr::LinkSignatureInvalid)
             ));
+            assert!(matches!(
+                verify_link::<_, MachineFaults<RustCrypto>>(&mut RustCrypto, &leaf, &leaf),
+                Err(LinkErr::Machine)
+            ));
+            assert_eq!(
+                SafeStrategyError::<()>::from(LinkErr::Machine),
+                SafeStrategyError::Machine
+            );
         }
 
         // An ECDSA leaf whose outer signature is RSA (real chains put ECDSA
@@ -822,7 +873,7 @@ mod tests {
                 let leaf =
                     DerCert::parse(&LEAF_ECDSA_RSA_SIGNED).expect("parse RSA-signed ECDSA leaf");
                 let ca = DerCert::parse(&RSA_CA).expect("parse RSA CA");
-                assert!(verify_link::<RustCrypto>(&leaf, &ca).is_ok());
+                assert!(verify_link::<_, RustCrypto>(&mut RustCrypto, &leaf, &ca).is_ok());
             }
 
             #[test]
@@ -833,9 +884,9 @@ mod tests {
                 // The mutated TBS must be rejected whether it fails to parse or
                 // parses but the RSA issuer signature no longer covers it — a
                 // silent parse failure must not vacuously pass the test.
-                let verified = DerCert::parse(&der)
-                    .map_err(|_| ())
-                    .and_then(|leaf| verify_link::<RustCrypto>(&leaf, &ca).map_err(|_| ()));
+                let verified = DerCert::parse(&der).map_err(|_| ()).and_then(|leaf| {
+                    verify_link::<_, RustCrypto>(&mut RustCrypto, &leaf, &ca).map_err(|_| ())
+                });
                 assert!(verified.is_err());
             }
         }

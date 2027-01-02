@@ -35,6 +35,12 @@ repos:
     -   id: fmt
         name: Fmt for krabitls_backend_probe
         args: ['--manifest-path=krabitls_backend_probe/Cargo.toml', '--']
+    -   id: fmt
+        name: Fmt for krabitls_p256_probe
+        args: ['--manifest-path=krabitls_p256_probe/Cargo.toml', '--']
+    -   id: fmt
+        name: Fmt for krabitls_hal_probe
+        args: ['--manifest-path=krabitls_hal_probe/Cargo.toml', '--']
 
 # Local hooks: fmt + clippy + the unit-test suite. `--lib` runs the ~220 lib
 # unit tests (fast, one binary) but skips the `tests/*.rs` integration binaries
@@ -73,3 +79,18 @@ repos:
         language: system
         pass_filenames: false
         files: ^(krabitls|krabitls_backend_probe)/.*\.(rs|toml)$
+    # krabitls's own tests always have `ed25519` on; this runs the built-in
+    # backend in a build without it.
+    -   id: krabitls-p256-probe
+        name: test krabitls_p256_probe (no ed25519)
+        entry: cargo test --manifest-path=krabitls_p256_probe/Cargo.toml
+        language: system
+        pass_filenames: false
+        files: ^(krabitls|krabitls_p256_probe)/.*\.(rs|toml)$
+    # The same for a build with every public-key operation on the machine.
+    -   id: krabitls-hal-probe
+        name: test krabitls_hal_probe (no software public-key crates)
+        entry: cargo test --manifest-path=krabitls_hal_probe/Cargo.toml
+        language: system
+        pass_filenames: false
+        files: ^(krabitls|krabitls_hal_probe)/.*\.(rs|toml)$

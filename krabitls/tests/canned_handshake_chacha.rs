@@ -6,10 +6,10 @@
 #![cfg(all(
     feature = "chacha20",
     not(feature = "cipher-aes"),
-    not(feature = "rsa"),
+    not(feature = "rsa-certs"),
     not(feature = "mldsa"),
     not(feature = "mlkem"),
-    not(feature = "ecdsa")
+    not(feature = "ecdsa-certs")
 ))]
 
 mod common;

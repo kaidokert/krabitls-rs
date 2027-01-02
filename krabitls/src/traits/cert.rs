@@ -65,8 +65,8 @@ pub enum CertView<'a> {
         /// DER bytes of the `Validity SEQUENCE { notBefore, notAfter }`.
         validity_der: &'a [u8],
     },
-    /// RSA server identity (RFC 3279). Available with `feature = "rsa"`.
-    #[cfg(feature = "rsa")]
+    /// RSA server identity (RFC 3279). Available with `feature = "rsa-certs"`.
+    #[cfg(feature = "rsa-certs")]
     Rsa {
         /// TBSCertificate bytes the cert's signature was computed over.
         tbs: &'a [u8],
@@ -111,10 +111,10 @@ pub enum CertView<'a> {
         /// Validity-SEQUENCE DER bytes; same as the other variants.
         validity_der: &'a [u8],
     },
-    /// ECDSA P-256 server identity (RFC 5480). Available with `feature = "ecdsa"`.
+    /// ECDSA P-256 server identity (RFC 5480). Available with `feature = "ecdsa-certs"`.
     /// The curve (and thus the CertificateVerify hash) is fixed by the variant;
     /// like ML-DSA, no outer-sig discriminator is carried.
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "ecdsa-certs")]
     EcdsaP256 {
         /// TBSCertificate bytes the cert's signature was computed over.
         tbs: &'a [u8],
@@ -126,15 +126,15 @@ pub enum CertView<'a> {
         /// ECDSA leaf/intermediate signed by an RSA issuer — a real chain shape
         /// the ECDSA SPKI kind alone doesn't reveal. `None` for the conventional
         /// ECDSA-issuer case (issuer curve fixes the hash at verify time).
-        #[cfg(feature = "rsa")]
+        #[cfg(feature = "rsa-certs")]
         outer_sig_alg: Option<RsaCertSigAlg>,
         /// SubjectAltName extension content; same shape as the other variants.
         san: Option<&'a [u8]>,
         /// Validity-SEQUENCE DER bytes; same as the other variants.
         validity_der: &'a [u8],
     },
-    /// ECDSA P-384 server identity (RFC 5480). Available with `feature = "ecdsa"`.
-    #[cfg(feature = "ecdsa")]
+    /// ECDSA P-384 server identity (RFC 5480). Available with `feature = "ecdsa-certs"`.
+    #[cfg(feature = "ecdsa-certs")]
     EcdsaP384 {
         /// TBSCertificate bytes the cert's signature was computed over.
         tbs: &'a [u8],
@@ -144,7 +144,7 @@ pub enum CertView<'a> {
         pubkey: &'a [u8],
         /// Outer RSA padding scheme when signed by an RSA issuer; see
         /// [`CertView::EcdsaP256`].
-        #[cfg(feature = "rsa")]
+        #[cfg(feature = "rsa-certs")]
         outer_sig_alg: Option<RsaCertSigAlg>,
         /// SubjectAltName extension content; same shape as the other variants.
         san: Option<&'a [u8]>,
@@ -155,7 +155,7 @@ pub enum CertView<'a> {
 
 /// RSA cert outer-signature padding scheme. Only sha256-based variants are
 /// recognized; krabitls doesn't advertise other hashes.
-#[cfg(feature = "rsa")]
+#[cfg(feature = "rsa-certs")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RsaCertSigAlg {
     /// `sha256WithRSAEncryption` (PKCS#1-v1.5, OID 1.2.840.113549.1.1.11).
@@ -185,13 +185,13 @@ impl<'a> CertView<'a> {
     pub fn tbs(&self) -> &'a [u8] {
         match self {
             CertView::Ed25519 { tbs, .. } => tbs,
-            #[cfg(feature = "rsa")]
+            #[cfg(feature = "rsa-certs")]
             CertView::Rsa { tbs, .. } => tbs,
             #[cfg(feature = "mldsa")]
             CertView::MlDsa { tbs, .. } => tbs,
-            #[cfg(feature = "ecdsa")]
+            #[cfg(feature = "ecdsa-certs")]
             CertView::EcdsaP256 { tbs, .. } => tbs,
-            #[cfg(feature = "ecdsa")]
+            #[cfg(feature = "ecdsa-certs")]
             CertView::EcdsaP384 { tbs, .. } => tbs,
         }
     }
@@ -200,13 +200,13 @@ impl<'a> CertView<'a> {
     pub fn san(&self) -> Option<&'a [u8]> {
         match self {
             CertView::Ed25519 { san, .. } => *san,
-            #[cfg(feature = "rsa")]
+            #[cfg(feature = "rsa-certs")]
             CertView::Rsa { san, .. } => *san,
             #[cfg(feature = "mldsa")]
             CertView::MlDsa { san, .. } => *san,
-            #[cfg(feature = "ecdsa")]
+            #[cfg(feature = "ecdsa-certs")]
             CertView::EcdsaP256 { san, .. } => *san,
-            #[cfg(feature = "ecdsa")]
+            #[cfg(feature = "ecdsa-certs")]
             CertView::EcdsaP384 { san, .. } => *san,
         }
     }
@@ -215,13 +215,13 @@ impl<'a> CertView<'a> {
     pub fn validity_der(&self) -> &'a [u8] {
         match self {
             CertView::Ed25519 { validity_der, .. } => validity_der,
-            #[cfg(feature = "rsa")]
+            #[cfg(feature = "rsa-certs")]
             CertView::Rsa { validity_der, .. } => validity_der,
             #[cfg(feature = "mldsa")]
             CertView::MlDsa { validity_der, .. } => validity_der,
-            #[cfg(feature = "ecdsa")]
+            #[cfg(feature = "ecdsa-certs")]
             CertView::EcdsaP256 { validity_der, .. } => validity_der,
-            #[cfg(feature = "ecdsa")]
+            #[cfg(feature = "ecdsa-certs")]
             CertView::EcdsaP384 { validity_der, .. } => validity_der,
         }
     }
@@ -269,7 +269,7 @@ pub enum CertParseError {
     TrailingBytes,
     /// The leaf's `SubjectPublicKeyInfo` `AlgorithmIdentifier` names an OID
     /// we don't recognize. The known set is Ed25519 (`1.3.101.112`, always)
-    /// and `rsaEncryption` (`1.2.840.113549.1.1.1`, under `feature = "rsa"`).
+    /// and `rsaEncryption` (`1.2.840.113549.1.1.1`, under `feature = "rsa-certs"`).
     /// The cert's *outer* `signatureAlgorithm` (issuer's signature) is not
     /// interpreted at parse time, so unknown values there don't trigger
     /// this variant; they only matter when self-sig verification runs.
@@ -297,12 +297,12 @@ pub enum CertParseError {
     /// truncated body, non-minimal INTEGER encoding (redundant leading
     /// zeros), exponent that doesn't fit in `u32`, or exponent that's
     /// even or less than 3 (RFC 8017 §3.1).
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "rsa-certs")]
     #[error("RSA pubkey SPKI did not decode as SEQUENCE {{ INTEGER, INTEGER }}")]
     BadRsaPubkey,
     /// RSA modulus length wasn't in the 128 B (RSA-1024) or 256 B
     /// (RSA-2048) set this crate's `rsa_verify` dispatch supports.
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "rsa-certs")]
     #[error("RSA modulus length was not 128 B (RSA-1024) or 256 B (RSA-2048)")]
     UnsupportedRsaKeySize,
     /// The ML-DSA SubjectPublicKey length didn't match the byte length the
@@ -313,7 +313,7 @@ pub enum CertParseError {
     WrongMlDsaPubkeyLength,
     /// The EC SubjectPublicKey wasn't a SEC1 uncompressed point (`0x04` prefix)
     /// of the length the namedCurve requires (65 B for P-256, 97 B for P-384).
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "ecdsa-certs")]
     #[error("EC SubjectPublicKey was not a 65/97-byte SEC1 uncompressed point")]
     WrongEcdsaPubkey,
 }

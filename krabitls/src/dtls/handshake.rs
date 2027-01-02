@@ -6,12 +6,12 @@
 //! byte-identical. The TLS writer is tightly coupled to the TLS record shape,
 //! so the DTLS ClientHello is written here rather than by parameterising it.
 
-#[cfg(feature = "rsa")]
+#[cfg(feature = "rsa-certs")]
 use crate::consts::SIG_SCHEME_RSA_PSS_RSAE_SHA256;
 use crate::consts::{
     HS_CLIENT_HELLO, LEGACY_SESSION_ID_LEN, NAMED_GROUP_X25519, SIG_SCHEME_ED25519,
 };
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "ecdsa-certs")]
 use crate::consts::{SIG_SCHEME_ECDSA_P256, SIG_SCHEME_ECDSA_P384};
 use crate::dtls::client::{MAX_CID_LEN, MAX_DATAGRAM};
 use crate::dtls::framing::{DTLS_1_2_LEGACY_VERSION, DTLS_1_3_VERSION};
@@ -98,22 +98,30 @@ impl<'a> Cursor<'a> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SigOffer {
     pub ed25519: bool,
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "ecdsa-certs")]
+    pub ecdsa_p256: bool,
+    #[cfg(feature = "ecdsa-certs")]
     pub ecdsa_p384: bool,
+    #[cfg(feature = "rsa-certs")]
+    pub rsa: bool,
 }
 
 impl SigOffer {
     #[cfg(test)]
     pub(crate) const ALL: Self = Self {
         ed25519: true,
-        #[cfg(feature = "ecdsa")]
+        #[cfg(feature = "ecdsa-certs")]
+        ecdsa_p256: true,
+        #[cfg(feature = "ecdsa-certs")]
         ecdsa_p384: true,
+        #[cfg(feature = "rsa-certs")]
+        rsa: true,
     };
 
     /// Whether backend `B` leaves this writer a scheme to offer. It writes no
     /// ML-DSA scheme, so that feature does not count.
     pub(crate) const fn has_scheme<B: VerifierBackend>() -> bool {
-        B::OFFERS_ED25519 || cfg!(any(feature = "ecdsa", feature = "rsa"))
+        B::OFFERS_ED25519 || B::OFFERS_RSA || B::OFFERS_ECDSA_P256 || B::OFFERS_ECDSA_P384
     }
 
     pub(crate) const fn of<B: VerifierBackend>() -> Self {
@@ -125,8 +133,12 @@ impl SigOffer {
         };
         Self {
             ed25519: B::OFFERS_ED25519,
-            #[cfg(feature = "ecdsa")]
+            #[cfg(feature = "ecdsa-certs")]
+            ecdsa_p256: B::OFFERS_ECDSA_P256,
+            #[cfg(feature = "ecdsa-certs")]
             ecdsa_p384: B::OFFERS_ECDSA_P384,
+            #[cfg(feature = "rsa-certs")]
+            rsa: B::OFFERS_RSA,
         }
     }
 }
@@ -190,9 +202,9 @@ pub(crate) fn write_client_hello(
     c.u16(2);
     c.u16(RECORD_SIZE_LIMIT);
 
-    // signature_algorithms: Ed25519 and ECDSA P-384 when the verify backend
-    // verifies them, ECDSA P-256 and RSA-PSS with their features, so the server
-    // may present any of those leaf types.
+    // signature_algorithms: each of Ed25519, ECDSA (with `ecdsa-certs`) and
+    // RSA-PSS (with `rsa-certs`) that the verify backend verifies, so the
+    // server may present any of those leaf types.
     c.u16(EXT_SIGNATURE_ALGORITHMS);
     let sa_ext_len_at = c.reserve_u16();
     let sa_list_len_at = c.reserve_u16();
@@ -200,15 +212,19 @@ pub(crate) fn write_client_hello(
     if offer.ed25519 {
         c.u16(SIG_SCHEME_ED25519);
     }
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "ecdsa-certs")]
     {
-        c.u16(SIG_SCHEME_ECDSA_P256);
+        if offer.ecdsa_p256 {
+            c.u16(SIG_SCHEME_ECDSA_P256);
+        }
         if offer.ecdsa_p384 {
             c.u16(SIG_SCHEME_ECDSA_P384);
         }
     }
-    #[cfg(feature = "rsa")]
-    c.u16(SIG_SCHEME_RSA_PSS_RSAE_SHA256);
+    #[cfg(feature = "rsa-certs")]
+    if offer.rsa {
+        c.u16(SIG_SCHEME_RSA_PSS_RSAE_SHA256);
+    }
     let sa_list_len = (c.pos - sa_start) as u16;
     c.patch_u16(sa_list_len_at, sa_list_len);
     c.patch_u16(sa_ext_len_at, sa_list_len + 2);
@@ -403,13 +419,13 @@ fn read_u16(b: &[u8], at: usize) -> Result<u16, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(any(feature = "ecdsa", not(feature = "rsa")))]
+    #[cfg(any(feature = "ecdsa-certs", feature = "rsa-certs", not(feature = "mldsa")))]
     use crate::backends::RustCrypto;
     use crate::consts::CIPHER_AES_128_GCM_SHA256;
     use crate::dtls::framing::{HS_HEADER_LEN, HandshakeHeader, PlaintextRecord};
-    #[cfg(any(feature = "ecdsa", feature = "rsa"))]
+    #[cfg(any(feature = "ecdsa-certs", feature = "rsa-certs"))]
     use crate::tests::{SigSchemes, offered_sig_schemes};
-    #[cfg(any(feature = "ecdsa", not(feature = "rsa")))]
+    #[cfg(any(feature = "ecdsa", not(any(feature = "rsa", feature = "mldsa"))))]
     use crate::traits::verify_provider::WithoutEd25519;
     #[cfg(feature = "ecdsa")]
     use crate::traits::verify_provider::WithoutP384;
@@ -449,7 +465,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(feature = "ecdsa", feature = "rsa"))]
+    #[cfg(any(feature = "ecdsa-certs", feature = "rsa-certs"))]
     fn sig_schemes_with(offer: SigOffer) -> (usize, SigSchemes) {
         let mut body = [0u8; 256];
         let n = write_client_hello(
@@ -466,7 +482,7 @@ mod tests {
         (n, offered_sig_schemes(&body[..n]))
     }
 
-    #[cfg(any(feature = "ecdsa", feature = "rsa"))]
+    #[cfg(any(feature = "ecdsa-certs", feature = "rsa-certs"))]
     #[test]
     fn client_hello_offers_ed25519_only_when_asked() {
         let (len, all) = sig_schemes_with(SigOffer::ALL);
@@ -484,7 +500,7 @@ mod tests {
         type Both = WithoutP384<WithoutEd25519<RustCrypto>>;
         const { assert!(SigOffer::has_scheme::<Both>()) };
 
-        let (len, all) = sig_schemes_with(SigOffer::ALL);
+        let (len, all) = sig_schemes_with(SigOffer::of::<RustCrypto>());
         let (p256_len, p256) = sig_schemes_with(SigOffer::of::<Both>());
         assert_eq!(p256_len, len - 4);
         assert_eq!(p256[0], SIG_SCHEME_ECDSA_P256);
@@ -495,14 +511,29 @@ mod tests {
         );
     }
 
-    #[cfg(not(any(feature = "ecdsa", feature = "rsa")))]
+    #[cfg(feature = "rsa-certs")]
+    #[test]
+    fn client_hello_offers_rsa_only_for_a_backend_that_verifies_it() {
+        assert_eq!(SigOffer::of::<RustCrypto>().rsa, cfg!(feature = "rsa"));
+
+        let (len, all) = sig_schemes_with(SigOffer::ALL);
+        let mut offer = SigOffer::ALL;
+        offer.rsa = false;
+        let (without_len, without) = sig_schemes_with(offer);
+        assert!(all.contains(&SIG_SCHEME_RSA_PSS_RSAE_SHA256));
+        assert!(!without.contains(&SIG_SCHEME_RSA_PSS_RSAE_SHA256));
+        assert_eq!(without.len(), all.len() - 1);
+        assert_eq!(without_len, len - 2);
+    }
+
+    #[cfg(not(any(feature = "ecdsa", feature = "rsa", feature = "mldsa")))]
     #[test]
     fn a_backend_without_ed25519_leaves_no_dtls_scheme() {
         const { assert!(SigOffer::has_scheme::<RustCrypto>()) };
         const { assert!(!SigOffer::has_scheme::<WithoutEd25519<RustCrypto>>()) };
     }
 
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "ecdsa-certs")]
     #[test]
     fn client_hello_offers_p384_only_when_asked() {
         let (len, all) = sig_schemes_with(SigOffer::ALL);
@@ -521,6 +552,24 @@ mod tests {
         assert_eq!(without_len, len - 2);
         assert_eq!(without[..2], all[..2]);
         assert_eq!(without[2..], all[3..]);
+    }
+
+    #[cfg(feature = "ecdsa-certs")]
+    #[test]
+    fn client_hello_offers_p256_only_for_a_backend_that_verifies_it() {
+        assert_eq!(
+            SigOffer::of::<RustCrypto>().ecdsa_p256,
+            cfg!(feature = "ecdsa")
+        );
+
+        let (len, all) = sig_schemes_with(SigOffer::ALL);
+        let (without_len, without) = sig_schemes_with(SigOffer {
+            ecdsa_p256: false,
+            ..SigOffer::ALL
+        });
+        assert_eq!(without_len, len - 2);
+        assert_eq!(without[..1], all[..1]);
+        assert_eq!(without[1..], all[2..]);
     }
 
     #[test]
@@ -936,26 +985,38 @@ mod tests {
 
         // HRR transcript: message_hash(H(CH1)) ‖ HRR ‖ CH2 ‖ SH (RFC 8446 §4.4.1).
         let ch1_hash = {
-            let mut t = TranscriptHash::<RustCrypto>::new();
-            t.update(&transcript_msg(1, &ch1[..ch1_len]));
-            t.snapshot().unwrap()
+            let mut t = TranscriptHash::new(&mut RustCrypto).unwrap();
+            t.update(&mut RustCrypto, &transcript_msg(1, &ch1[..ch1_len]))
+                .unwrap();
+            t.snapshot(&mut RustCrypto).unwrap()
         };
-        let mut transcript = TranscriptHash::<RustCrypto>::new();
-        transcript.update(&[0xFE, 0x00, 0x00, 0x20]);
-        transcript.update(ch1_hash.as_bytes());
-        transcript.update(&transcript_msg(2, &hrr_body));
-        transcript.update(&transcript_msg(1, &ch2[..ch2_len]));
-        transcript.update(&transcript_msg(2, &sh_body));
-        let th = transcript.snapshot().unwrap();
+        let mut transcript = TranscriptHash::new(&mut RustCrypto).unwrap();
+        transcript
+            .update(&mut RustCrypto, &[0xFE, 0x00, 0x00, 0x20])
+            .unwrap();
+        transcript
+            .update(&mut RustCrypto, ch1_hash.as_bytes())
+            .unwrap();
+        transcript
+            .update(&mut RustCrypto, &transcript_msg(2, &hrr_body))
+            .unwrap();
+        transcript
+            .update(&mut RustCrypto, &transcript_msg(1, &ch2[..ch2_len]))
+            .unwrap();
+        transcript
+            .update(&mut RustCrypto, &transcript_msg(2, &sh_body))
+            .unwrap();
+        let th = transcript.snapshot(&mut RustCrypto).unwrap();
 
-        let hk = derive_handshake_keys::<Suite, RustCrypto>(
+        let hk = derive_handshake_keys::<Suite, _>(
+            &mut RustCrypto,
             &x25519_shared(&priv_key, &server_share),
             &th,
         )
         .unwrap();
         let opened = hk
             .server
-            .open(0, 0, &mut flight)
+            .open(&mut RustCrypto, 0, 0, &mut flight)
             .expect("AEAD open of the epoch-2 flight failed");
         assert_eq!(opened.content_type, CT_HANDSHAKE);
         let hh = HandshakeHeader::parse(opened.content).unwrap();
@@ -1029,19 +1090,31 @@ mod tests {
         };
 
         let ch1_hash = {
-            let mut t = TranscriptHash::<RustCrypto>::new();
-            t.update(&transcript_msg(1, &ch1[..ch1_len]));
-            t.snapshot().unwrap()
+            let mut t = TranscriptHash::new(&mut RustCrypto).unwrap();
+            t.update(&mut RustCrypto, &transcript_msg(1, &ch1[..ch1_len]))
+                .unwrap();
+            t.snapshot(&mut RustCrypto).unwrap()
         };
-        let mut transcript = TranscriptHash::<RustCrypto>::new();
-        transcript.update(&[0xFE, 0x00, 0x00, 0x20]);
-        transcript.update(ch1_hash.as_bytes());
-        transcript.update(&transcript_msg(2, &hrr_body));
-        transcript.update(&transcript_msg(1, &ch2[..ch2_len]));
-        transcript.update(&transcript_msg(2, &sh_body));
-        let hk = derive_handshake_keys::<Suite, RustCrypto>(
+        let mut transcript = TranscriptHash::new(&mut RustCrypto).unwrap();
+        transcript
+            .update(&mut RustCrypto, &[0xFE, 0x00, 0x00, 0x20])
+            .unwrap();
+        transcript
+            .update(&mut RustCrypto, ch1_hash.as_bytes())
+            .unwrap();
+        transcript
+            .update(&mut RustCrypto, &transcript_msg(2, &hrr_body))
+            .unwrap();
+        transcript
+            .update(&mut RustCrypto, &transcript_msg(1, &ch2[..ch2_len]))
+            .unwrap();
+        transcript
+            .update(&mut RustCrypto, &transcript_msg(2, &sh_body))
+            .unwrap();
+        let hk = derive_handshake_keys::<Suite, _>(
+            &mut RustCrypto,
             &x25519_shared(&priv_key, &server_share),
-            &transcript.snapshot().unwrap(),
+            &transcript.snapshot(&mut RustCrypto).unwrap(),
         )
         .unwrap();
 
@@ -1051,7 +1124,7 @@ mod tests {
         let mut seq = 0u64;
         loop {
             let mut dg = recv_dgram(&sock);
-            let opened = hk.server.open(0, seq, &mut dg).unwrap();
+            let opened = hk.server.open(&mut RustCrypto, 0, seq, &mut dg).unwrap();
             let hh = HandshakeHeader::parse(opened.content).unwrap();
             let body = &opened.content[HS_HEADER_LEN..HS_HEADER_LEN + hh.length as usize];
             plaintext.extend_from_slice(&transcript_msg(hh.msg_type, body));
@@ -1155,20 +1228,32 @@ mod tests {
         };
 
         // --- transcript through ServerHello + handshake keys ---
-        let mut transcript = TranscriptHash::<RustCrypto>::new();
+        let mut transcript = TranscriptHash::new(&mut RustCrypto).unwrap();
         let ch1_hash = {
-            let mut t = TranscriptHash::<RustCrypto>::new();
-            t.update(&transcript_msg(1, &ch1[..ch1_len]));
-            t.snapshot().unwrap()
+            let mut t = TranscriptHash::new(&mut RustCrypto).unwrap();
+            t.update(&mut RustCrypto, &transcript_msg(1, &ch1[..ch1_len]))
+                .unwrap();
+            t.snapshot(&mut RustCrypto).unwrap()
         };
-        transcript.update(&[0xFE, 0x00, 0x00, 0x20]);
-        transcript.update(ch1_hash.as_bytes());
-        transcript.update(&transcript_msg(2, &hrr_body));
-        transcript.update(&transcript_msg(1, &ch2[..ch2_len]));
-        transcript.update(&transcript_msg(2, &sh_body));
-        let hk = derive_handshake_keys::<Suite, RustCrypto>(
+        transcript
+            .update(&mut RustCrypto, &[0xFE, 0x00, 0x00, 0x20])
+            .unwrap();
+        transcript
+            .update(&mut RustCrypto, ch1_hash.as_bytes())
+            .unwrap();
+        transcript
+            .update(&mut RustCrypto, &transcript_msg(2, &hrr_body))
+            .unwrap();
+        transcript
+            .update(&mut RustCrypto, &transcript_msg(1, &ch2[..ch2_len]))
+            .unwrap();
+        transcript
+            .update(&mut RustCrypto, &transcript_msg(2, &sh_body))
+            .unwrap();
+        let hk = derive_handshake_keys::<Suite, _>(
+            &mut RustCrypto,
             &x25519_shared(&priv_key, &server_share),
-            &transcript.snapshot().unwrap(),
+            &transcript.snapshot(&mut RustCrypto).unwrap(),
         )
         .unwrap();
 
@@ -1177,7 +1262,10 @@ mod tests {
         let mut srv_seq = 0u64;
         loop {
             let mut dg = recv_dgram(&sock);
-            let opened = hk.server.open(0, srv_seq, &mut dg).unwrap();
+            let opened = hk
+                .server
+                .open(&mut RustCrypto, 0, srv_seq, &mut dg)
+                .unwrap();
             let hh = HandshakeHeader::parse(opened.content).unwrap();
             let body = &opened.content[HS_HEADER_LEN..HS_HEADER_LEN + hh.length as usize];
             plaintext.extend_from_slice(&transcript_msg(hh.msg_type, body));
@@ -1187,23 +1275,27 @@ mod tests {
             }
         }
         let flight = parse_server_flight(&plaintext).unwrap();
-        transcript.update(flight.ee_full);
+        transcript.update(&mut RustCrypto, flight.ee_full).unwrap();
         if let Some(creq) = flight.cert_request_full {
-            transcript.update(creq);
+            transcript.update(&mut RustCrypto, creq).unwrap();
         }
-        transcript.update(flight.cert_full);
-        transcript.update(flight.cv_full);
-        transcript.update(flight.fin_full);
-        let th_server_fin = transcript.snapshot().unwrap();
+        transcript
+            .update(&mut RustCrypto, flight.cert_full)
+            .unwrap();
+        transcript.update(&mut RustCrypto, flight.cv_full).unwrap();
+        transcript.update(&mut RustCrypto, flight.fin_full).unwrap();
+        let th_server_fin = transcript.snapshot(&mut RustCrypto).unwrap();
 
         // --- client Finished, epoch 2 (server runs with `-d`, no client auth,
         // so the client flight is a bare Finished; message_seq continues 0,1,2) ---
-        let fin_data = dtls_finished_mac::<RustCrypto>(&hk.client_hs_ts, &th_server_fin).unwrap();
+        let fin_data =
+            dtls_finished_mac(&mut RustCrypto, &hk.client_hs_ts, &th_server_fin).unwrap();
         let fin_msg = dtls_hs_msg(HS_FINISHED, 2, &fin_data[..]);
         let mut rec = [0u8; 128];
         let n = hk
             .client
             .seal(
+                &mut RustCrypto,
                 SealHeader {
                     epoch: 2,
                     seq: 0,
@@ -1219,16 +1311,17 @@ mod tests {
         sock.send(&rec[..n]).unwrap();
 
         // --- epoch-3 application keys ---
-        let master = dtls_master_secret::<RustCrypto>(&hk.hs_secret).unwrap();
+        let master = dtls_master_secret(&mut RustCrypto, &hk.hs_secret).unwrap();
         let (c_ap, s_ap) =
-            dtls_application_traffic_secrets::<RustCrypto>(&master, &th_server_fin).unwrap();
-        let client_app = EpochKeys::<Suite>::derive::<RustCrypto>(&c_ap).unwrap();
-        let server_app = EpochKeys::<Suite>::derive::<RustCrypto>(&s_ap).unwrap();
+            dtls_application_traffic_secrets(&mut RustCrypto, &master, &th_server_fin).unwrap();
+        let client_app = EpochKeys::<Suite, RustCrypto>::derive(&mut RustCrypto, &c_ap).unwrap();
+        let server_app = EpochKeys::<Suite, RustCrypto>::derive(&mut RustCrypto, &s_ap).unwrap();
 
         // --- send app data, then read the server's echo (epoch 3) ---
         let mut apprec = [0u8; 128];
         let m = client_app
             .seal(
+                &mut RustCrypto,
                 SealHeader {
                     epoch: 3,
                     seq: 0,
@@ -1255,7 +1348,7 @@ mod tests {
             if dg.first().is_none_or(|&b| b & 0xE0 != 0x20) {
                 continue;
             }
-            if let Ok(opened) = server_app.open(0, app_seq, &mut dg)
+            if let Ok(opened) = server_app.open(&mut RustCrypto, 0, app_seq, &mut dg)
                 && opened.content_type == CT_APPLICATION_DATA
             {
                 got_echo = true;

@@ -26,7 +26,7 @@
     feature = "ecdsa",
     feature = "dev-utils",
     not(feature = "chacha20"),
-    not(feature = "rsa"),
+    not(feature = "rsa-certs"),
     not(feature = "mldsa"),
     not(feature = "mlkem")
 ))]

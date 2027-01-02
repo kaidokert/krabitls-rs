@@ -1,0 +1,4 @@
+# krabitls seed-0 AES-128-GCM P-256 ECDHE ECDSA-P256 mTLS ServerHello (128 bytes),
+# captured from a local openssl s_server. Regenerate with the `#[ignore]`d
+# `capture` test in `canned_handshake_crypto_hal_only.rs`; do not hand-edit.
+160303007b020000770303602608a6a40fab3d1c017a049e1617e3a1ac78f894678feb101d980236cc7da700130100004f002b00020304003300450017004104f9bfcb2592781fb3b6f2f66c07cbefab77dea5c6f9b76d096c4b46e338c7802d1e0b64c5f2a3788e2e8a908b17c79837b13f25c2f32b334355de2a0b0a56bb3d

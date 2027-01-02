@@ -49,6 +49,10 @@ chacha20 = ["footprint_handshakes/chacha20"]
 # (`DefaultStream::connect`) through the seed-0 canned fixtures via
 # `SeededRng` + `CannedTransport`.
 canned-replay = ["footprint_handshakes/canned-replay"]
+# Asymmetric crypto on `krabi-crypto-hal` software machines; `hal-rsa` for the
+# RSA rows.
+hal = ["footprint_handshakes/hal"]
+hal-rsa = ["hal", "rsa", "footprint_handshakes/hal-rsa"]
 full-stack = ["footprint_handshakes/full-stack"]
 bigint-heapless = ["footprint_handshakes/bigint-heapless"]
 # Opt-in size-clawback feature: forward to footprint_handshakes / krabitls.

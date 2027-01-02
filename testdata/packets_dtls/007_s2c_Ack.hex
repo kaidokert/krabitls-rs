@@ -1,0 +1,4 @@
+# Ack datagram (40 bytes) of a DTLS 1.3 handshake captured from a
+# server answering the client of `dtls::client::tests::captured_handshake`:
+# TLS_AES_128_GCM_SHA256, X25519, an Ed25519 leaf, cookie round-trip.
+2f5fe20023c06871c7e1428b29a89595db307c70c794eba363082ead144bb97326174929967aad63

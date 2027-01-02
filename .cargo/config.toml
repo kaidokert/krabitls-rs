@@ -1,0 +1,8 @@
+# krabi-crypto-hal and the primitive crates' krabi-crypto-hal features are not
+# on crates.io yet. Cargo reads this for any build started in this repository.
+[patch.crates-io]
+krabi-crypto-hal = { git = "https://github.com/kaidokert/krabi-crypto-hal-rs", tag = "v0.1.0-alpha.1" }
+modmath = { git = "https://github.com/kaidokert/modmath-rs", tag = "v0.7.2-alpha.2" }
+rsa_heapless = { git = "https://github.com/kaidokert/RSA", tag = "v0.8.0-alpha.1" }
+ed25519_heapless = { git = "https://github.com/kaidokert/ed25519", tag = "v0.7.1-alpha.1" }
+krabiecdsa = { git = "https://github.com/kaidokert/krabiecdsa-rs", tag = "v0.8.2-alpha.1" }

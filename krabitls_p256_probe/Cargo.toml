@@ -1,0 +1,15 @@
+# krabitls as a P-256-only client builds it: no `ed25519`, no `x25519-kx`.
+# krabitls's own tests always have `ed25519` on, so this crate is where the
+# built-in backend without Ed25519 is run. Not published; CI tests it.
+[package]
+name = "krabitls_p256_probe"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+krabitls = { path = "../krabitls", default-features = false, features = ["cert-der", "cipher-aes", "p256-kx", "ecdsa"] }

@@ -11,25 +11,35 @@
 // they're excluded like the sibling AES fixture.
 #![cfg(all(
     feature = "cipher-aes",
+    feature = "x25519-kx",
     not(feature = "chacha20"),
-    not(feature = "rsa"),
+    not(feature = "rsa-certs"),
     not(feature = "mldsa"),
-    not(feature = "ecdsa"),
+    not(feature = "ecdsa-certs"),
     not(feature = "mlkem"),
     // X25519-only fixtures; p256-kx shifts the ClientHello transcript.
-    not(feature = "p256-kx"),
+    not(feature = "p256-group"),
     // The captured CertificateVerify is deterministic Ed25519; `blinding` hedges
     // it (non-deterministic), so this byte-golden only holds with blinding off.
     not(feature = "blinding")
 ))]
 
+use krabi_crypto_hal::ErrorKind as MachineError;
+use krabitls::backends::{
+    CryptoHalEd25519, CryptoHalEd25519Signer, CryptoHalX25519, DerCert, RustCrypto,
+};
+use krabitls::client::error::{ClientAuthFlightError, FlightError};
 use krabitls::client::{
-    ClientParams, ConnectError, ConnectionError, DefaultScratch, DefaultStream, Ed25519ClientAuth,
-    HandshakeError, RuntimeSuitePolicy, Transport,
+    ClientAuthError, ClientConfig, ClientParams, ConfigSuitePolicy, ConnectError, ConnectionError,
+    DefaultScratch, DefaultStream, DefaultVerify, Ed25519ClientAuth, HandshakeError,
+    RuntimeSuitePolicy, TlsStream, Transport,
 };
 use krabitls_fixtures::{CannedError, CannedTransport, SeededRng};
 
+#[path = "common/board.rs"]
+mod board;
 mod common;
+use board::{Board, Lent};
 use common::parse_hex;
 
 const CLIENT_HELLO_HEX: &str = include_str!("../../testdata/packets_mtls/001_c2s_ClientHello.hex");
@@ -79,6 +89,324 @@ fn facade_completes_mtls_handshake_against_canned_fixtures() {
         expected_tx.as_slice(),
         "client mTLS second flight diverged from the captured reference",
     );
+}
+
+struct OnBoard<'a>(Lent<'a>);
+
+impl<'a> ClientConfig for OnBoard<'a> {
+    type Machine = &'a mut Board;
+    type CertParser = DerCert;
+    type Verifiers = RustCrypto;
+    type Kx = RustCrypto;
+
+    const SUITES: ConfigSuitePolicy = ConfigSuitePolicy::AesOnly;
+}
+
+/// The mTLS handshake on `board`. Whether it completed.
+fn mtls_on(board: &mut Board) -> bool {
+    let mut server_stream = parse_hex(SERVER_HELLO_HEX);
+    server_stream.extend_from_slice(&parse_hex(SERVER_FLIGHT_HEX));
+    let signer = Ed25519ClientAuth::from_seed(&CLIENT_SEED, CLIENT_LEAF_DER)
+        .expect("seed derives the fixture client key");
+    let params = ClientParams::self_signed("mtls-fixture.local")
+        .suite_policy(RuntimeSuitePolicy::Default)
+        .with_client_auth(&signer);
+    let mut scratch = DefaultScratch::new();
+    let mut rng = SeededRng::new(0);
+    let transport = CannedTransport::<2048>::new(&server_stream);
+
+    TlsStream::<_, OnBoard, DefaultVerify, 16384, 16645, 4096, 8>::connect_on(
+        board,
+        &params,
+        &mut scratch,
+        transport,
+        &mut rng,
+    )
+    .is_ok()
+}
+
+#[test]
+fn a_failure_of_any_machine_call_releases_the_transcript() {
+    let mut board = Board::default();
+    assert!(mtls_on(&mut board));
+    assert_eq!((board.opened, board.released), (1, 1));
+    // The stream is dropped connected, and gives its keys back.
+    assert_eq!((board.keys_imported, board.keys_destroyed), (4, 4));
+    assert_eq!(board.most_keys_held, 2);
+
+    let calls = board.calls;
+    assert!(calls > 20, "{calls} calls");
+    for fail_at in 1..=calls {
+        let mut board = Board {
+            fail_at,
+            ..Board::default()
+        };
+        assert!(!mtls_on(&mut board), "call {fail_at}");
+        assert_eq!(board.opened, board.released, "call {fail_at}");
+        assert_eq!(board.keys_imported, board.keys_destroyed, "call {fail_at}");
+    }
+}
+
+#[test]
+fn a_refused_key_releases_the_transcript_and_the_keys_held() {
+    for refuse_key_at in 1..=4 {
+        let mut board = Board {
+            refuse_key_at,
+            ..Board::default()
+        };
+        assert!(!mtls_on(&mut board), "key {refuse_key_at}");
+        assert_eq!(board.opened, board.released, "key {refuse_key_at}");
+        assert_eq!(
+            board.keys_imported, board.keys_destroyed,
+            "key {refuse_key_at}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_record_releases_the_transcript_and_its_key() {
+    let mut board = Board::default();
+    assert!(mtls_on(&mut board));
+    // The last record is the close_notify a dropped stream sends, whose
+    // failure nothing can report.
+    let records = board.records - 1;
+    // At least the server's flight and the client's.
+    assert!(records >= 2, "{records} records");
+    for fail_record_at in 1..=records {
+        let mut board = Board {
+            fail_record_at,
+            ..Board::default()
+        };
+        assert!(!mtls_on(&mut board), "record {fail_record_at}");
+        assert_eq!(board.opened, board.released, "record {fail_record_at}");
+        assert_eq!(board.keys_imported, board.keys_destroyed);
+    }
+}
+
+struct VerifyingOnBoard<'a>(Lent<'a>);
+
+impl<'a> ClientConfig for VerifyingOnBoard<'a> {
+    type Machine = &'a mut Board;
+    type CertParser = DerCert;
+    type Verifiers = CryptoHalEd25519;
+    type Kx = RustCrypto;
+
+    const SUITES: ConfigSuitePolicy = ConfigSuitePolicy::AesOnly;
+}
+
+/// The mTLS handshake with the server's Ed25519 signatures verified on
+/// `board`.
+fn mtls_verified_on(board: &mut Board) -> Result<Vec<u8>, ConnectError<CannedError>> {
+    let mut server_stream = parse_hex(SERVER_HELLO_HEX);
+    server_stream.extend_from_slice(&parse_hex(SERVER_FLIGHT_HEX));
+    let signer = Ed25519ClientAuth::from_seed(&CLIENT_SEED, CLIENT_LEAF_DER)
+        .expect("seed derives the fixture client key");
+    let params = ClientParams::self_signed("mtls-fixture.local")
+        .suite_policy(RuntimeSuitePolicy::Default)
+        .with_client_auth(&signer);
+    let mut scratch = DefaultScratch::new();
+    let mut rng = SeededRng::new(0);
+    let transport = CannedTransport::<2048>::new(&server_stream);
+
+    TlsStream::<_, VerifyingOnBoard, DefaultVerify, 16384, 16645, 4096, 8>::connect_on(
+        board,
+        &params,
+        &mut scratch,
+        transport,
+        &mut rng,
+    )
+    .map(|tls| tls.transport().captured_tx().to_vec())
+}
+
+#[test]
+fn ed25519_is_verified_on_the_lent_board() {
+    // Ed25519 hashes inside the machine's `verify`, so one hash state does.
+    let mut board = Board::default();
+    let sent = mtls_verified_on(&mut board).expect("the handshake completes");
+    let mut expected_tx = parse_hex(CLIENT_HELLO_HEX);
+    expected_tx.extend_from_slice(&parse_hex(CLIENT_FLIGHT_HEX));
+    assert_eq!(sent, expected_tx);
+    // The certificate's own signature and the CertificateVerify.
+    assert_eq!(board.verifications, 2);
+    assert_eq!((board.opened, board.released), (1, 1));
+    assert_eq!(board.keys_imported, board.keys_destroyed);
+}
+
+#[test]
+fn a_failing_ed25519_verification_is_a_machine_failure() {
+    let mut board = Board {
+        fail_verification_at: 1,
+        ..Board::default()
+    };
+    assert!(matches!(
+        mtls_verified_on(&mut board),
+        Err(ConnectError::Handshake(HandshakeError::StrategyRejected))
+    ));
+    assert_eq!(board.opened, board.released);
+    assert_eq!(board.keys_imported, board.keys_destroyed);
+
+    let mut board = Board {
+        fail_verification_at: 2,
+        ..Board::default()
+    };
+    assert!(matches!(
+        mtls_verified_on(&mut board),
+        Err(ConnectError::Handshake(HandshakeError::Connection(
+            ConnectionError::Flight(FlightError::CertVerifyMachine)
+        )))
+    ));
+    assert_eq!(board.opened, board.released);
+    assert_eq!(board.keys_imported, board.keys_destroyed);
+}
+
+/// Everything on the board: the hashing and records, the key exchange, the
+/// server's signatures and the client's.
+struct AllOnBoard<'a>(Lent<'a>);
+
+impl<'a> ClientConfig for AllOnBoard<'a> {
+    type Machine = &'a mut Board;
+    type CertParser = DerCert;
+    type Verifiers = CryptoHalEd25519;
+    type Kx = CryptoHalX25519;
+
+    const SUITES: ConfigSuitePolicy = ConfigSuitePolicy::AesOnly;
+}
+
+/// The mTLS handshake with the client's key held by `board`, on the stream
+/// `server_stream`.
+fn mtls_signed_on(
+    board: &mut Board,
+    server_stream: &[u8],
+) -> Result<Vec<u8>, ConnectError<CannedError>> {
+    mtls_signed_on_sending::<2048>(board, server_stream)
+}
+
+/// As [`mtls_signed_on`], with a transport that takes `TX` octets.
+fn mtls_signed_on_sending<const TX: usize>(
+    board: &mut Board,
+    server_stream: &[u8],
+) -> Result<Vec<u8>, ConnectError<CannedError>> {
+    let key = Board::ed25519_key(&CLIENT_SEED);
+    let signer = CryptoHalEd25519Signer::new(&key, CLIENT_LEAF_DER);
+    let params = ClientParams::self_signed("mtls-fixture.local")
+        .suite_policy(RuntimeSuitePolicy::Default)
+        .with_client_auth(&signer);
+    let mut scratch = DefaultScratch::new();
+    let mut rng = SeededRng::new(0);
+    let transport = CannedTransport::<TX>::new(server_stream);
+
+    TlsStream::<_, AllOnBoard, DefaultVerify, 16384, 16645, 4096, 8>::connect_on(
+        board,
+        &params,
+        &mut scratch,
+        transport,
+        &mut rng,
+    )
+    .map(|tls| tls.transport().captured_tx().to_vec())
+}
+
+fn server_stream() -> Vec<u8> {
+    let mut stream = parse_hex(SERVER_HELLO_HEX);
+    stream.extend_from_slice(&parse_hex(SERVER_FLIGHT_HEX));
+    stream
+}
+
+#[test]
+fn ed25519_is_signed_on_the_lent_board() {
+    let mut board = Board::default();
+    let sent = mtls_signed_on(&mut board, &server_stream()).expect("the handshake completes");
+    let mut expected_tx = parse_hex(CLIENT_HELLO_HEX);
+    expected_tx.extend_from_slice(&parse_hex(CLIENT_FLIGHT_HEX));
+    assert_eq!(sent, expected_tx);
+    assert_eq!(board.signatures, 1);
+    assert_eq!(board.verifications, 2);
+    assert!(board.holds_nothing());
+}
+
+#[test]
+fn a_failing_signature_is_reported_by_its_cause() {
+    for (fault, expected) in [
+        (None, ClientAuthError::Machine),
+        (Some(MachineError::InvalidInput), ClientAuthError::BadKey),
+        (Some(MachineError::Denied), ClientAuthError::Refused),
+    ] {
+        let mut board = Board {
+            fail_signature_at: 1,
+            signature_fault: fault,
+            ..Board::default()
+        };
+        let failed = mtls_signed_on(&mut board, &server_stream());
+        assert!(
+            matches!(
+                failed,
+                Err(ConnectError::Handshake(HandshakeError::Connection(
+                    ConnectionError::ClientAuth(ClientAuthFlightError::Sign(e))
+                ))) if e == expected
+            ),
+            "{fault:?}: {failed:?}"
+        );
+        assert!(board.holds_nothing(), "{fault:?}");
+    }
+}
+
+#[test]
+fn a_failure_of_any_machine_call_leaves_nothing_on_the_board() {
+    let mut board = Board::default();
+    mtls_signed_on(&mut board, &server_stream()).expect("the handshake completes");
+    for fail_at in 1..=board.calls {
+        let mut board = Board {
+            fail_at,
+            ..Board::default()
+        };
+        assert!(
+            mtls_signed_on(&mut board, &server_stream()).is_err(),
+            "call {fail_at}"
+        );
+        assert!(board.holds_nothing(), "call {fail_at}");
+    }
+    // Not the close_notify a dropped stream sends, whose failure nothing can
+    // report.
+    for fail_record_at in 1..board.records {
+        let mut board = Board {
+            fail_record_at,
+            ..Board::default()
+        };
+        assert!(mtls_signed_on(&mut board, &server_stream()).is_err());
+        assert!(board.holds_nothing(), "record {fail_record_at}");
+    }
+}
+
+#[test]
+fn a_handshake_abandoned_anywhere_leaves_nothing_on_the_board() {
+    let stream = server_stream();
+    // Short of each record, and at its end.
+    let mut cuts = Vec::new();
+    let mut at = 0;
+    while at + 5 <= stream.len() {
+        cuts.extend([at, at + 3]);
+        at += 5 + usize::from(u16::from_be_bytes([stream[at + 3], stream[at + 4]]));
+        cuts.push(at - 1);
+    }
+    assert!(cuts.len() > 6, "{cuts:?}");
+    for cut in cuts {
+        let mut board = Board::default();
+        assert!(
+            mtls_signed_on(&mut board, &stream[..cut]).is_err(),
+            "cut {cut}"
+        );
+        assert!(board.holds_nothing(), "cut {cut}");
+        assert_eq!(board.signatures, 0, "cut {cut}");
+    }
+}
+
+#[test]
+fn a_signed_flight_the_transport_cannot_send_leaves_nothing_on_the_board() {
+    // Room for the 150-octet ClientHello only.
+    let mut board = Board::default();
+    let failed = mtls_signed_on_sending::<400>(&mut board, &server_stream());
+    assert!(matches!(failed, Err(ConnectError::Io(_))), "{failed:?}");
+    assert_eq!(board.signatures, 1);
+    assert!(board.holds_nothing());
 }
 
 /// Delivers the first `first_read` bytes in one read and the rest in the next.

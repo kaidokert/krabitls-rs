@@ -1,0 +1,4 @@
+# krabitls seed-0 AES-128-GCM + ECDSA-P384 server-cert ServerHello (95 bytes),
+# captured from a local fixed-reply TLS echo server. Regenerate with the
+# `#[ignore]`d `capture_p384_ecdsa_fixtures` test; do not hand-edit.
+160303005a020000560303becc34a2be4968110a49253d9cebfa774e14df170613e34abadf6d27fac92c2500130100002e002b0002030400330024001d0020058359010507c3de6dd855821431d102384deeb6d1cd62c4012a088a34cbb73f

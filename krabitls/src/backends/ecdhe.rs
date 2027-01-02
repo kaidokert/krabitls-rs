@@ -23,7 +23,7 @@ type P256DecapKey = DecapsulationKey<P256, EcdsaP256CtBn, P256Blinding>;
 
 /// SEC1-uncompressed public point (`0x04 || X || Y`) sent in the key_share, and
 /// the length of the server's P-256 share.
-pub const P256_SHARE_BYTES: usize = 65;
+pub const P256_SHARE_BYTES: usize = crate::consts::P256_SHARE_BYTES;
 /// ECDH shared-secret length: the 32-byte affine X-coordinate of `d·P`.
 pub const P256_SS_BYTES: usize = 32;
 
@@ -38,8 +38,7 @@ pub struct EcdheP256 {
     secret: P256DecapKey,
 }
 
-// `secret` clears itself when the struct drops, so the marker is sound — it
-// lets `KxGroup::Secret` require zeroize-on-drop of every backend.
+// `secret` clears itself when the struct drops, so the marker is sound.
 impl zeroize::ZeroizeOnDrop for EcdheP256 {}
 
 impl EcdheP256 {

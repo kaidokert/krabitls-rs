@@ -6,3 +6,5 @@ target/
 repro/
 footprint/handshakes/Cargo.lock
 krabitls_backend_probe/Cargo.lock
+krabitls_p256_probe/Cargo.lock
+krabitls_hal_probe/Cargo.lock

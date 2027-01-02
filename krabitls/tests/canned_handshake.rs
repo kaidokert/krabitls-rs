@@ -8,39 +8,42 @@
 // validity is skipped here; the `Clocked` path is unit-tested in `identity.rs`.
 #![cfg(all(
     feature = "cipher-aes",
+    feature = "x25519-kx",
+    // The RSA cases verify with the built-in backend.
+    any(not(feature = "rsa-certs"), feature = "rsa"),
     not(feature = "chacha20"),
     not(feature = "mldsa"),
-    not(feature = "ecdsa"),
+    not(feature = "ecdsa-certs"),
     not(feature = "mlkem"),
     // p256-kx adds a second key_share, shifting the ClientHello transcript away
     // from these X25519-only fixtures — the P-256 path has its own canned test.
-    not(feature = "p256-kx")
+    not(feature = "p256-group")
 ))]
 
 use krabitls::client::{ClientParams, DefaultScratch, DefaultStream, RuntimeSuitePolicy};
 // Only the `try_read` test (gated off `rsa`/`chacha20`) drives a custom transport.
-#[cfg(all(not(feature = "rsa"), not(feature = "chacha20")))]
+#[cfg(all(not(feature = "rsa-certs"), not(feature = "chacha20")))]
 use krabitls::client::Transport;
-#[cfg(all(not(feature = "rsa"), not(feature = "chacha20")))]
+#[cfg(all(not(feature = "rsa-certs"), not(feature = "chacha20")))]
 use krabitls_fixtures::CannedError;
 use krabitls_fixtures::{CannedTransport, SeededRng};
 
 mod common;
 use common::parse_hex;
 
-#[cfg(all(not(feature = "rsa"), not(feature = "chacha20")))]
+#[cfg(all(not(feature = "rsa-certs"), not(feature = "chacha20")))]
 const CLIENT_HELLO_HEX: &str = include_str!("../../testdata/packets/001_c2s_ClientHello.hex");
-#[cfg(all(not(feature = "rsa"), not(feature = "chacha20")))]
+#[cfg(all(not(feature = "rsa-certs"), not(feature = "chacha20")))]
 const SERVER_HELLO_HEX: &str = include_str!("../../testdata/packets/002_s2c_ServerHello.hex");
-#[cfg(all(not(feature = "rsa"), not(feature = "chacha20")))]
+#[cfg(all(not(feature = "rsa-certs"), not(feature = "chacha20")))]
 const SERVER_FLIGHT_HEX: &str =
     include_str!("../../testdata/packets/003_s2c_ServerFlight_encrypted.hex");
-#[cfg(all(not(feature = "rsa"), not(feature = "chacha20")))]
+#[cfg(all(not(feature = "rsa-certs"), not(feature = "chacha20")))]
 const CLIENT_FINISHED_HEX: &str =
     include_str!("../../testdata/packets/004_c2s_ClientFinished_encrypted.hex");
-#[cfg(all(not(feature = "rsa"), not(feature = "chacha20")))]
+#[cfg(all(not(feature = "rsa-certs"), not(feature = "chacha20")))]
 const APP_DATA_SEND_HEX: &str = include_str!("../../testdata/packets/005_c2s_AppData_send_0.hex");
-#[cfg(all(not(feature = "rsa"), not(feature = "chacha20")))]
+#[cfg(all(not(feature = "rsa-certs"), not(feature = "chacha20")))]
 const APP_DATA_REPLY_HEX: &str = include_str!("../../testdata/packets/006_s2c_AppData_reply_0.hex");
 
 #[cfg(all(feature = "rsa", feature = "cipher-aes", not(feature = "chacha20")))]
@@ -70,13 +73,13 @@ const RSA_APP_DATA_REPLY_PLAINTEXT: &[u8] = b"hello back from the test server";
 
 /// First app-data plaintext the Python client sent at seed 0.
 /// Matches `tls_fixture/demo.sh`: `cli.py --send "hello from the embedded client"`.
-#[cfg(all(not(feature = "rsa"), not(feature = "chacha20")))]
+#[cfg(all(not(feature = "rsa-certs"), not(feature = "chacha20")))]
 const APP_DATA_SEND_PLAINTEXT: &[u8] = b"hello from the embedded client";
 /// First app-data plaintext the Python server replied with at seed 0.
-#[cfg(all(not(feature = "rsa"), not(feature = "chacha20")))]
+#[cfg(all(not(feature = "rsa-certs"), not(feature = "chacha20")))]
 const APP_DATA_REPLY_PLAINTEXT: &[u8] = "hello back \u{2014} server here".as_bytes();
 
-#[cfg(all(not(feature = "rsa"), not(feature = "chacha20")))]
+#[cfg(all(not(feature = "rsa-certs"), not(feature = "chacha20")))]
 #[test]
 fn facade_completes_handshake_against_canned_fixtures() {
     let server_hello = parse_hex(SERVER_HELLO_HEX);
@@ -107,7 +110,7 @@ fn facade_completes_handshake_against_canned_fixtures() {
     );
 }
 
-#[cfg(all(not(feature = "rsa"), not(feature = "chacha20")))]
+#[cfg(all(not(feature = "rsa-certs"), not(feature = "chacha20")))]
 #[test]
 fn facade_round_trips_first_app_record_pair() {
     let server_hello = parse_hex(SERVER_HELLO_HEX);
@@ -162,7 +165,7 @@ fn facade_round_trips_first_app_record_pair() {
 /// is held out of the handshake stream so the engine can't buffer it early (one
 /// `CannedTransport` read pulls everything available), which is what lets the
 /// first `try_read` observe the would-block instead of the record.
-#[cfg(all(not(feature = "rsa"), not(feature = "chacha20")))]
+#[cfg(all(not(feature = "rsa-certs"), not(feature = "chacha20")))]
 struct HandshakeThenPolledReply<'r, const TX: usize> {
     hs: CannedTransport<'r, TX>,
     reply: &'r [u8],
@@ -170,7 +173,7 @@ struct HandshakeThenPolledReply<'r, const TX: usize> {
     blocked_once: bool,
 }
 
-#[cfg(all(not(feature = "rsa"), not(feature = "chacha20")))]
+#[cfg(all(not(feature = "rsa-certs"), not(feature = "chacha20")))]
 impl<const TX: usize> Transport for HandshakeThenPolledReply<'_, TX> {
     type Error = CannedError;
 
@@ -195,7 +198,7 @@ impl<const TX: usize> Transport for HandshakeThenPolledReply<'_, TX> {
     }
 }
 
-#[cfg(all(not(feature = "rsa"), not(feature = "chacha20")))]
+#[cfg(all(not(feature = "rsa-certs"), not(feature = "chacha20")))]
 #[test]
 fn try_read_returns_none_then_the_app_record() {
     let server_hello = parse_hex(SERVER_HELLO_HEX);
@@ -232,7 +235,7 @@ fn try_read_returns_none_then_the_app_record() {
     assert_eq!(&buf[..n], APP_DATA_REPLY_PLAINTEXT);
 }
 
-#[cfg(all(not(feature = "rsa"), not(feature = "chacha20")))]
+#[cfg(all(not(feature = "rsa-certs"), not(feature = "chacha20")))]
 #[test]
 fn reconnect_on_reused_scratch_completes() {
     // Smoke test: a static `Scratch` reused across `connect()` calls is the

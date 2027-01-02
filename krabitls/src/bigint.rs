@@ -18,37 +18,62 @@
 /// Config A — per-role compile-time `FixedUInt` widths (the default).
 #[cfg(all(
     not(feature = "bigint-heapless"),
+    any(
+        feature = "ed25519",
+        feature = "rsa",
+        feature = "ecdsa",
+        feature = "p256-kx"
+    ),
     not(all(test, any(feature = "carrier-bnum", feature = "carrier-crypto-bigint")))
 ))]
 mod carrier {
     use fixed_bigint::FixedUInt;
 
     /// 512-bit vartime carrier for Ed25519 *verification*.
+    #[cfg(feature = "ed25519")]
     pub(crate) type Curve25519VerifyBn = FixedUInt<u32, 16>;
     /// 512-bit constant-time carrier for X25519 + Ed25519 *signing* (secret scalar).
+    #[cfg(feature = "ed25519")]
     pub(crate) type Curve25519CtBn = FixedUInt<u32, 16, const_num_traits::Ct>;
 
     /// 1024-bit RSA *verification* carrier.
-    #[cfg(feature = "rsa-1024")]
+    #[cfg(all(feature = "rsa", feature = "rsa-1024"))]
     pub(crate) type RsaU1024 = FixedUInt<u32, 32>;
     /// 2048-bit RSA *verification* carrier.
     #[cfg(feature = "rsa")]
     pub(crate) type RsaU2048 = FixedUInt<u32, 64>;
     /// 3072-bit RSA *verification* carrier.
-    #[cfg(feature = "rsa-3072")]
+    #[cfg(all(feature = "rsa", feature = "rsa-3072"))]
     pub(crate) type RsaU3072 = FixedUInt<u32, 96>;
     /// 4096-bit RSA *verification* carrier.
-    #[cfg(feature = "rsa-4096")]
+    #[cfg(all(feature = "rsa", feature = "rsa-4096"))]
     pub(crate) type RsaU4096 = FixedUInt<u32, 128>;
     /// Constant-time carrier for RSA *signing* (private `d`). One carrier sized
     /// to the widest enabled width; narrower keys sign sub-capacity, so the sign
     /// path stays a single monomorphization across all widths.
-    #[cfg(feature = "rsa-4096")]
+    #[cfg(all(feature = "rsa", feature = "rsa-4096"))]
     pub(crate) type RsaSignBn = FixedUInt<u32, 128, const_num_traits::Ct>;
-    #[cfg(all(feature = "rsa-3072", not(feature = "rsa-4096")))]
+    #[cfg(all(
+        all(feature = "rsa", feature = "rsa-3072"),
+        not(all(feature = "rsa", feature = "rsa-4096"))
+    ))]
     pub(crate) type RsaSignBn = FixedUInt<u32, 96, const_num_traits::Ct>;
-    #[cfg(all(feature = "rsa", not(any(feature = "rsa-3072", feature = "rsa-4096"))))]
+    #[cfg(all(
+        feature = "rsa",
+        not(any(
+            all(feature = "rsa", feature = "rsa-3072"),
+            all(feature = "rsa", feature = "rsa-4096")
+        ))
+    ))]
     pub(crate) type RsaSignBn = FixedUInt<u32, 64, const_num_traits::Ct>;
+    /// Constant-time carrier for the two half-width exponentiations of RSA
+    /// *signing* by CRT, sized to half the widest enabled modulus.
+    #[cfg(all(feature = "rsa", feature = "rsa-4096"))]
+    pub(crate) type RsaCrtBn = FixedUInt<u32, 64, const_num_traits::Ct>;
+    #[cfg(all(feature = "rsa", feature = "rsa-3072", not(feature = "rsa-4096")))]
+    pub(crate) type RsaCrtBn = FixedUInt<u32, 48, const_num_traits::Ct>;
+    #[cfg(all(feature = "rsa", not(any(feature = "rsa-3072", feature = "rsa-4096"))))]
+    pub(crate) type RsaCrtBn = FixedUInt<u32, 32, const_num_traits::Ct>;
 
     /// 256-bit vartime carrier for ECDSA P-256 *verification*.
     #[cfg(feature = "ecdsa")]
@@ -68,9 +93,16 @@ mod carrier {
 /// Config B — one runtime-length `HeaplessBigInt`, separate Nct + Ct.
 #[cfg(all(
     feature = "bigint-heapless",
+    any(
+        feature = "ed25519",
+        feature = "rsa",
+        feature = "ecdsa",
+        feature = "p256-kx"
+    ),
     not(all(test, any(feature = "carrier-bnum", feature = "carrier-crypto-bigint")))
 ))]
 mod carrier {
+    #[cfg(any(feature = "ed25519", feature = "rsa", feature = "ecdsa"))]
     use fixed_bigint::HeaplessBigInt;
     // The constant-time EC scalar carriers stay fixed exact-width even here:
     // krabiecdsa's CT ladder (sign + ECDH) requires the backend width to equal
@@ -80,34 +112,56 @@ mod carrier {
 
     /// Unified vartime carrier — every Nct role. CAP follows the widest enabled
     /// RSA width so a 3072/4096-bit modulus still fits.
-    #[cfg(feature = "rsa-4096")]
+    #[cfg(all(feature = "rsa", feature = "rsa-4096"))]
     type UnifiedBn = HeaplessBigInt<u32, 128>;
-    #[cfg(all(feature = "rsa-3072", not(feature = "rsa-4096")))]
+    #[cfg(all(
+        all(feature = "rsa", feature = "rsa-3072"),
+        not(all(feature = "rsa", feature = "rsa-4096"))
+    ))]
     type UnifiedBn = HeaplessBigInt<u32, 96>;
-    #[cfg(not(any(feature = "rsa-3072", feature = "rsa-4096")))]
+    #[cfg(all(
+        any(feature = "ed25519", feature = "rsa", feature = "ecdsa"),
+        not(any(
+            all(feature = "rsa", feature = "rsa-3072"),
+            all(feature = "rsa", feature = "rsa-4096")
+        ))
+    ))]
     type UnifiedBn = HeaplessBigInt<u32, 64>;
     /// Unified constant-time carrier — every Ct role. CAP follows the widest
     /// enabled RSA width (mirrors `UnifiedBn`) so RSA signing at 3072/4096 fits.
-    #[cfg(feature = "rsa-4096")]
+    #[cfg(all(feature = "rsa", feature = "rsa-4096"))]
     type UnifiedCtBn = HeaplessBigInt<u32, 128, const_num_traits::Ct>;
-    #[cfg(all(feature = "rsa-3072", not(feature = "rsa-4096")))]
+    #[cfg(all(
+        all(feature = "rsa", feature = "rsa-3072"),
+        not(all(feature = "rsa", feature = "rsa-4096"))
+    ))]
     type UnifiedCtBn = HeaplessBigInt<u32, 96, const_num_traits::Ct>;
-    #[cfg(not(any(feature = "rsa-3072", feature = "rsa-4096")))]
+    #[cfg(all(
+        any(feature = "ed25519", feature = "rsa"),
+        not(any(
+            all(feature = "rsa", feature = "rsa-3072"),
+            all(feature = "rsa", feature = "rsa-4096")
+        ))
+    ))]
     type UnifiedCtBn = HeaplessBigInt<u32, 64, const_num_traits::Ct>;
 
+    #[cfg(feature = "ed25519")]
     pub(crate) type Curve25519VerifyBn = UnifiedBn;
+    #[cfg(feature = "ed25519")]
     pub(crate) type Curve25519CtBn = UnifiedCtBn;
 
-    #[cfg(feature = "rsa-1024")]
+    #[cfg(all(feature = "rsa", feature = "rsa-1024"))]
     pub(crate) type RsaU1024 = UnifiedBn;
     #[cfg(feature = "rsa")]
     pub(crate) type RsaU2048 = UnifiedBn;
-    #[cfg(feature = "rsa-3072")]
+    #[cfg(all(feature = "rsa", feature = "rsa-3072"))]
     pub(crate) type RsaU3072 = UnifiedBn;
-    #[cfg(feature = "rsa-4096")]
+    #[cfg(all(feature = "rsa", feature = "rsa-4096"))]
     pub(crate) type RsaU4096 = UnifiedBn;
     #[cfg(feature = "rsa")]
     pub(crate) type RsaSignBn = UnifiedCtBn;
+    #[cfg(feature = "rsa")]
+    pub(crate) type RsaCrtBn = UnifiedCtBn;
 
     #[cfg(feature = "ecdsa")]
     pub(crate) type EcdsaP256Bn = UnifiedBn;
@@ -124,7 +178,15 @@ mod carrier {
 #[cfg(all(test, any(feature = "carrier-bnum", feature = "carrier-crypto-bigint")))]
 mod test_carriers;
 
-#[cfg(not(all(test, any(feature = "carrier-bnum", feature = "carrier-crypto-bigint"))))]
+#[cfg(all(
+    any(
+        feature = "ed25519",
+        feature = "rsa",
+        feature = "ecdsa",
+        feature = "p256-kx"
+    ),
+    not(all(test, any(feature = "carrier-bnum", feature = "carrier-crypto-bigint")))
+))]
 pub(crate) use carrier::*;
 #[cfg(all(test, any(feature = "carrier-bnum", feature = "carrier-crypto-bigint")))]
 pub(crate) use test_carriers::*;

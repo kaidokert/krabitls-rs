@@ -186,7 +186,7 @@ fn pin_mismatch_ed25519_last_byte() {
 // Needs a second pin algorithm to form a cross-algorithm mismatch; in an
 // Ed25519-only build no such pair exists (the `_Phantom` sentinel is now
 // uninhabited).
-#[cfg(feature = "rsa")]
+#[cfg(feature = "rsa-certs")]
 #[test]
 fn pin_algorithm_mismatch() {
     let pk = [0x42u8; 32];
@@ -298,7 +298,7 @@ mod ip_host_tests {
     }
 }
 
-#[cfg(feature = "rsa")]
+#[cfg(feature = "rsa-certs")]
 mod rsa_tests {
     use super::super::*;
     use super::verify_pinned_pubkey;
@@ -580,7 +580,7 @@ fn verify_pinned_pubkey(
                 Err(IdentityError::PinMismatch)
             }
         }
-        #[cfg(feature = "rsa")]
+        #[cfg(feature = "rsa-certs")]
         (
             CertView::Rsa {
                 modulus, exponent, ..

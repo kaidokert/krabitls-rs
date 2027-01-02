@@ -52,19 +52,40 @@ carrier-crypto-bigint = []
 # `.text` on multi-algo builds at a wider per-value footprint. Fixed is the
 # absence of this feature, so `--no-default-features` still selects a carrier.
 bigint-heapless = []
-# RSA cert + CertificateVerify support (rsa_pss_rsae_sha256 + the self-signed
-# cert's outer PKCS#1-v1.5). Pulls in rsa_heapless. The default (rsa-disabled)
-# binary is untouched. `rsa` carries the mandatory 2048-bit width; enabling it
-# alone is the 2048-only build (there is no subtractive `_only` knob). 1024/3072/
-# 4096 are additive opt-ins below.
-rsa = ["dep:rsa_heapless", "sha2/oid"]
+# RSA server certificates and CertificateVerify (rsa_pss_rsae_sha256 + the
+# self-signed cert's outer PKCS#1-v1.5), verified in software on `rsa_heapless`
+# over the `crate::bigint` carriers, and the `RsaClientAuth` signer; and
+# `RustCrypto` as an RSA machine on `modmath`, for `CryptoHalRsa` and
+# `CryptoHalRsaSigner`. Carries the mandatory 2048-bit width; 1024/3072/4096
+# are additive opt-ins below.
+rsa = [
+    "rsa-certs",
+    "rsa-crypto-hal",
+    "dep:rsa_heapless",
+    "rsa_heapless/modmath",
+    "dep:modmath",
+    "sha2/oid",
+]
+# The part of `rsa` with no arithmetic and no dependency: certificate parsing,
+# the signature scheme and the verifier seam. On its own, for a verifier
+# backend that does RSA elsewhere. The built-in backend then refuses RSA keys,
+# and the ClientHello offers the scheme only for a backend that verifies it.
+rsa-certs = []
+# `backends::CryptoHalRsa`: RSA verification on the connection's
+# `krabi-crypto-hal` machine, such as one with a public-key accelerator. `rsa_heapless` does the padding
+# checks and none of the arithmetic.
+rsa-crypto-hal = [
+    "rsa-certs",
+    "dep:rsa_heapless",
+    "rsa_heapless/krabi-crypto-hal",
+]
 # Additional RSA modulus widths (verify + cert-parse acceptance). Additive — each
-# links its carrier + dispatch/parse arm on top of `rsa`'s 2048 baseline, so the
+# links its carrier + dispatch/parse arm on top of the 2048 baseline, so the
 # default build (and the thumbv7m -Oz Bug-2 zone) stays byte-identical unless a
 # width is opted in. RSA-1024 is legacy; 3072/4096 are non-critical.
-rsa-1024 = ["rsa"]
-rsa-3072 = ["rsa"]
-rsa-4096 = ["rsa"]
+rsa-1024 = ["rsa-certs"]
+rsa-3072 = ["rsa-certs"]
+rsa-4096 = ["rsa-certs"]
 # Alternate HKDF / SHA-256 backend wired to jedisct1's `hmac-sha256` crate
 # (a standalone all-in-one impl with no `digest` / `crypto-common` /
 # `generic-array` dependency). Pull this in when the binary should drop
@@ -98,7 +119,7 @@ cipher-aes = ["dep:aes-gcm"]
 # controlled-profile deployments where the cert is known to be PSS-signed.
 # CertificateVerify always uses PSS for our advertised scheme so this
 # feature doesn't affect handshake semantics.
-rsa_pss_only = ["rsa"]
+rsa_pss_only = ["rsa-certs"]
 # Cert parser backend selector + `der` gate. On (default) → der-crate-backed
 # parser, and the cert validity-window check (`.clocked()`) is available since
 # it decodes UTCTime/GeneralizedTime through `der`. Off → in-tree TLV walker,
@@ -126,7 +147,12 @@ mlkem = ["dep:krabipqc", "x25519-kx"]
 # 6979 deterministic nonce; constant-time — see its docs for the threat model).
 # Signing links only when `EcdsaClientAuth` is constructed, so a verify-only
 # build stays byte-identical, same as `rsa`.
-ecdsa = ["dep:krabiecdsa", "fixed-bigint/cios"]
+ecdsa = ["ecdsa-certs", "dep:krabiecdsa", "krabiecdsa/krabi-crypto-hal", "fixed-bigint/cios"]
+# The part of `ecdsa` with no arithmetic and no dependency: certificate parsing,
+# the signature schemes and the verifier seam, for a verifier backend and
+# signer that run on the connection's machine. On its own the built-in backend
+# refuses ECDSA keys.
+ecdsa-certs = []
 # Deprecated compat alias: signing folded into `ecdsa` (see above). Kept so
 # downstream `--features ecdsa-sign` builds from 0.4.1 keep resolving without a
 # breaking (0.5.0) bump; remove at the next minor.
@@ -137,7 +163,18 @@ ecdsa-sign = ["ecdsa"]
 # — the server picks. Needed for gateways that refuse X25519 (e.g. Azure IoT).
 # Pulls krabiecdsa's constant-time `ecdh` primitive (shares the CT carrier with
 # the `ecdsa` verify path); orthogonal to `ecdsa` server-cert verification.
-p256-kx = ["dep:krabiecdsa", "krabiecdsa/ecdh", "dep:kem", "fixed-bigint/cios"]
+p256-kx = [
+    "p256-group",
+    "dep:krabiecdsa",
+    "krabiecdsa/ecdh",
+    "krabiecdsa/krabi-crypto-hal",
+    "dep:kem",
+    "fixed-bigint/cios",
+]
+# The secp256r1 named group with no arithmetic and no dependency, for a
+# key-exchange backend on the connection's machine. On its own the built-in
+# backend cannot run the group.
+p256-group = []
 # X25519 (named group 0x001D) key exchange — the classical primary group.
 # Default ON. Turn it OFF (`--no-default-features`) together with `p256-kx` to
 # build a client that offers *only* secp256r1 ECDHE — no X25519 key_share, no
@@ -146,12 +183,21 @@ p256-kx = ["dep:krabiecdsa", "krabiecdsa/ecdh", "dep:kem", "fixed-bigint/cios"]
 # `mlkem` (X25519MLKEM768) is a hybrid built on X25519, so it requires this.
 # Pulls the `kem` crate: X25519 agreement runs through ed25519_heapless's
 # X25519-as-KEM (blinder-at-keygen personality selected by `blinding`).
-x25519-kx = ["dep:kem"]
+x25519-kx = ["x25519-group", "dep:kem", "ed25519"]
+# The X25519 named group with no arithmetic and no dependency, as `p256-group`.
+x25519-group = []
+# Ed25519 server-certificate verification and client authentication on
+# `ed25519_heapless`. `x25519-kx` turns it on because the key exchange runs on
+# the same crate. With it off the built-in verify backend refuses Ed25519
+# keys and the ClientHello does not offer the scheme, so another signature
+# feature (`ecdsa`, `rsa` or `mldsa`) is needed.
+ed25519 = ["dep:ed25519_heapless", "ed25519_heapless/krabi-crypto-hal"]
 
 [dependencies]
 embedded-io = { version = "0.7.1", default-features = false }
 hmac-sha256 = { version = "1", default-features = false, features = ["traits011"], optional = true }
-rsa_heapless = { version = "0.7.0", default-features = false, features = ["modmath", "pkcs1v15"], optional = true }
+krabi-crypto-hal = "0.1"
+rsa_heapless = { version = "0.8.0-alpha.1", default-features = false, features = ["pkcs1v15"], optional = true }
 
 # RustCrypto next line — all share hybrid-array / crypto-common 0.2.
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "zeroize"], optional = true }
@@ -170,7 +216,7 @@ sha2 = { version = "0.11", default-features = false }
 digest = { version = "0.11", default-features = false }
 hmac = { version = "0.13", default-features = false }
 hkdf = { version = "0.13", default-features = false }
-ed25519_heapless = { version = "0.7.0", default-features = false, features = ["sha512-sha2"] }
+ed25519_heapless = { version = "0.7.1", default-features = false, features = ["sha512-sha2"], optional = true }
 fixed-bigint = { version = "0.7.0", default-features = false, features = ["use-unsafe", "zeroize", "cios"] }
 const-num-traits = { version = "0.4.0", default-features = false, features = ["ct"] }
 der = { version = "0.8.0", default-features = false, features = ["oid"], optional = true }
@@ -181,7 +227,9 @@ thiserror = { version = "2", default-features = false }
 signature = { version = "3", default-features = false }
 rand_core = { version = "0.10", default-features = false }
 krabipqc = { version = "0.1.7", default-features = false, optional = true }
-krabiecdsa = { version = "0.8.0", default-features = false, optional = true }
+krabiecdsa = { version = "0.8.2", default-features = false, optional = true }
+# The RSA exponentiation `RustCrypto` runs as a machine, for `rsa`.
+modmath = { version = "0.7.2", default-features = false, features = ["krabi-crypto-hal"], optional = true }
 # ECDH-as-KEM types (Ciphertext/SharedKey/Array + traits) for the blinded P-256
 # key exchange; krabiecdsa exposes ECDH only through the `kem` traits.
 kem = { version = "0.3", default-features = false, optional = true }
@@ -191,14 +239,22 @@ kem = { version = "0.3", default-features = false, optional = true }
 # CSPRNG) never reaches a published build. The dev-dependency cycle back to
 # krabitls is allowed by Cargo. `default-features = false` so the fixtures
 # crate inherits whatever cipher this test build selects instead of forcing
-# `cipher-aes`.
+# `cipher-aes`. Its `ed25519` feature turns krabitls's on for every test
+# build: the handshake fixtures carry an Ed25519 server certificate.
 [dev-dependencies]
-krabitls_fixtures = { path = "../krabitls_fixtures", default-features = false }
+krabitls_fixtures = { path = "../krabitls_fixtures", default-features = false, features = ["ed25519"] }
+# The software RSA-PSS `Sign` machine the `CryptoHalRsaSigner` test runs on.
+rsa_heapless = { version = "0.8.0-alpha.1", default-features = false, features = ["krabi-crypto-hal", "modmath"] }
+# The software `ModExp` machine the `CryptoHalRsa` test runs on.
+modmath = { version = "0.7.2", default-features = false, features = ["krabi-crypto-hal"] }
+# The software `Verify` and `KeyExchange` machines the `CryptoHal*` tests run on.
+ed25519_heapless = { version = "0.7.1", default-features = false, features = ["sha512-sha2", "krabi-crypto-hal"] }
+krabiecdsa = { version = "0.8.2", default-features = false, features = ["krabi-crypto-hal"] }
 
 # Backend carrier matrix (see `src/backend_matrix.rs`): the `_patched` forks add
 # the const-num-traits + modmath-cios impls upstream lacks, so bnum and
 # crypto-bigint can stand in as `crate::bigint` carriers in tests. Git dev-deps
 # are stripped from the published manifest (as modmath does), so these have zero
 # publish impact. Tags track the modmath 0.6 line.
-bnum_patched = { package = "bnum", git = "https://github.com/kaidokert/bnum.git", tag = "v0.14.4-const-21", default-features = false, features = ["zeroize"] }
-crypto-bigint_patched = { package = "crypto-bigint", git = "https://github.com/kaidokert/crypto-bigint.git", tag = "v0.7.5-const-21", default-features = false, features = ["zeroize", "subtle"] }
+bnum_patched = { package = "bnum", git = "https://github.com/kaidokert/bnum.git", tag = "v0.14.4-const-22", default-features = false, features = ["zeroize"] }
+crypto-bigint_patched = { package = "crypto-bigint", git = "https://github.com/kaidokert/crypto-bigint.git", tag = "v0.7.5-const-22", default-features = false, features = ["zeroize", "subtle"] }

@@ -11,7 +11,8 @@
 use crate::aead::{CipherSuite, RecordKeys, split_inner_plaintext};
 use crate::hkdf::HkdfLabelError;
 use crate::newtype::Secret;
-use crate::traits::HkdfSha256;
+use crate::traits::{AeadError, Machine};
+use zeroize::Zeroize;
 
 /// Top three bits of the first header byte mark a DTLSCiphertext with the
 /// unified header (RFC 9147 §4): `0b001`. The remaining bits are flags.
@@ -80,26 +81,44 @@ pub(crate) enum DtlsRecordError {
     CiphertextTooShort,
     #[error("AEAD authentication failed")]
     Aead,
+    #[error("the machine could not seal the record")]
+    Machine,
     #[error("inner plaintext malformed")]
     InnerPlaintext,
 }
 
 /// Per-epoch key material: the AEAD keys plus the record-number-encryption
 /// primitive keyed with this epoch's `sn_key` (RFC 9147 §5.9).
-pub(crate) struct EpochKeys<S: DtlsSuite> {
-    keys: RecordKeys<S>,
+pub(crate) struct EpochKeys<S: DtlsSuite, H: Machine> {
+    // `None` once released: a connected client gives its keys back in place.
+    keys: Option<RecordKeys<S, H>>,
     masker: S::Masker,
 }
 
-impl<S: DtlsSuite> EpochKeys<S> {
+impl<S: DtlsSuite, H: Machine> EpochKeys<S, H> {
     /// Derive both the AEAD keys and the sequence-number masker from one
     /// traffic secret. The AEAD key/iv use the DTLS `"dtls13"` label prefix
     /// (RFC 9147 §5.9), so this cannot reuse the TLS `RecordKeys::derive`.
-    pub(crate) fn derive<H: HkdfSha256>(traffic_secret: &Secret) -> Result<Self, HkdfLabelError> {
+    pub(crate) fn derive(machine: &mut H, traffic_secret: &Secret) -> Result<Self, HkdfLabelError> {
+        // The masker first: nothing after the machine takes the key can fail
+        // and leave it there.
+        let masker = S::derive_masker(machine, traffic_secret)?;
         Ok(Self {
-            keys: S::derive_record_keys::<H>(traffic_secret)?,
-            masker: S::derive_masker::<H>(traffic_secret)?,
+            keys: Some(S::derive_record_keys(machine, traffic_secret)?),
+            masker,
         })
+    }
+
+    /// Give the AEAD key back to the machine.
+    pub(crate) fn destroy(mut self, machine: &mut H) {
+        self.release(machine);
+    }
+
+    /// [`destroy`](Self::destroy) in place. Records fail after this.
+    pub(crate) fn release(&mut self, machine: &mut H) {
+        if let Some(keys) = self.keys.take() {
+            keys.destroy(machine);
+        }
     }
 
     /// Seal `content` into a DTLS 1.3 record in `out`, returning the record
@@ -107,6 +126,7 @@ impl<S: DtlsSuite> EpochKeys<S> {
     /// always emitted (`L = 1`).
     pub(crate) fn seal<'o>(
         &self,
+        machine: &mut H,
         hdr: SealHeader<'_>,
         content: &[u8],
         content_type: u8,
@@ -164,10 +184,18 @@ impl<S: DtlsSuite> EpochKeys<S> {
         // AAD is the header with the cleartext sequence number, which both sides
         // agree on: the receiver decrypts the sequence number before opening.
         let (header, body) = out.split_at_mut(header_len);
-        let tag = self
-            .keys
-            .seal_in_place(header, seq, &mut body[..inner_len])
-            .map_err(|_| DtlsRecordError::Aead)?;
+        let sealed = match &self.keys {
+            Some(keys) => keys.seal_in_place(machine, header, seq, &mut body[..inner_len]),
+            None => Err(AeadError),
+        };
+        let tag = match sealed {
+            Ok(tag) => tag,
+            Err(_) => {
+                // A machine that fails may leave the plaintext where it was.
+                body[..inner_len].zeroize();
+                return Err(DtlsRecordError::Machine);
+            }
+        };
         body[inner_len..body_len].copy_from_slice(&tag);
 
         // Sample the ciphertext and mask the sequence number in place (§4.2.3).
@@ -187,6 +215,7 @@ impl<S: DtlsSuite> EpochKeys<S> {
     /// of the full sequence number from its truncated on-wire form.
     pub(crate) fn open<'r>(
         &self,
+        machine: &mut H,
         cid_len: usize,
         expected_seq: u64,
         record: &'r mut [u8],
@@ -243,9 +272,14 @@ impl<S: DtlsSuite> EpochKeys<S> {
         let (ciphertext, tag) = body.split_at_mut(inner_len);
         let mut tag_arr = [0u8; TAG_LEN];
         tag_arr.copy_from_slice(&tag[..TAG_LEN]);
-        self.keys
-            .open_in_place(header, seq, ciphertext, &tag_arr)
-            .map_err(|_| DtlsRecordError::Aead)?;
+        let opened = match &self.keys {
+            Some(keys) => keys.open_in_place(machine, header, seq, ciphertext, &tag_arr),
+            None => Err(AeadError),
+        };
+        if opened.is_err() {
+            ciphertext.zeroize();
+            return Err(DtlsRecordError::Aead);
+        }
 
         let (content, content_type) =
             split_inner_plaintext(ciphertext).map_err(|_| DtlsRecordError::InnerPlaintext)?;
@@ -318,10 +352,12 @@ pub(crate) trait DtlsSuite: CipherSuite {
     type Masker;
     /// Derive this suite's AEAD `RecordKeys` from a traffic secret using the
     /// DTLS `"dtls13"` label prefix (not the TLS `RecordKeys::derive`).
-    fn derive_record_keys<H: HkdfSha256>(
+    fn derive_record_keys<H: Machine>(
+        machine: &mut H,
         traffic_secret: &Secret,
-    ) -> Result<RecordKeys<Self>, HkdfLabelError>;
-    fn derive_masker<H: HkdfSha256>(
+    ) -> Result<RecordKeys<Self, H>, HkdfLabelError>;
+    fn derive_masker<H: Machine>(
+        machine: &mut H,
         traffic_secret: &Secret,
     ) -> Result<Self::Masker, HkdfLabelError>;
     /// XOR the record-number mask (derived from `sample`) into `seq_bytes` in
@@ -331,31 +367,30 @@ pub(crate) trait DtlsSuite: CipherSuite {
 
 #[cfg(feature = "cipher-aes")]
 mod aes_mask {
-    use super::{CipherSuite, DtlsSuite, HkdfLabelError, RecordKeys, SN_SAMPLE_LEN, Secret};
+    use super::{DtlsSuite, HkdfLabelError, RecordKeys, SN_SAMPLE_LEN, Secret};
     use crate::aead::Aes128GcmSha256;
     use crate::hkdf::{dtls_traffic_keys, sn_key};
-    use crate::traits::HkdfSha256;
+    use crate::traits::Machine;
     use aes_gcm::aes::Aes128;
     use aes_gcm::aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 
-    impl<C> DtlsSuite for Aes128GcmSha256<C>
-    where
-        Aes128GcmSha256<C>: CipherSuite<KeyBytes = [u8; 16]>,
-    {
+    impl DtlsSuite for Aes128GcmSha256 {
         const CIPHER_SUITE_ID: u16 = crate::consts::CIPHER_AES_128_GCM_SHA256;
         type Masker = Aes128;
 
-        fn derive_record_keys<H: HkdfSha256>(
+        fn derive_record_keys<H: Machine>(
+            machine: &mut H,
             traffic_secret: &Secret,
-        ) -> Result<RecordKeys<Self>, HkdfLabelError> {
-            let (key, iv) = dtls_traffic_keys::<H, 16>(traffic_secret)?;
-            Ok(RecordKeys { key, iv })
+        ) -> Result<RecordKeys<Self, H>, HkdfLabelError> {
+            let (key, iv) = dtls_traffic_keys::<_, 16>(machine, traffic_secret)?;
+            RecordKeys::import(machine, &*key, iv)
         }
 
-        fn derive_masker<H: HkdfSha256>(
+        fn derive_masker<H: Machine>(
+            machine: &mut H,
             traffic_secret: &Secret,
         ) -> Result<Self::Masker, HkdfLabelError> {
-            let key = sn_key::<H, 16>(traffic_secret)?;
+            let key = sn_key::<_, 16>(machine, traffic_secret)?;
             Ok(Aes128::new(&Array::from(*key)))
         }
 
@@ -372,32 +407,31 @@ mod aes_mask {
 
 #[cfg(feature = "chacha20")]
 mod chacha_mask {
-    use super::{CipherSuite, DtlsSuite, HkdfLabelError, RecordKeys, SN_SAMPLE_LEN, Secret};
+    use super::{DtlsSuite, HkdfLabelError, RecordKeys, SN_SAMPLE_LEN, Secret};
     use crate::aead::ChaCha20Poly1305Sha256;
     use crate::hkdf::{dtls_traffic_keys, sn_key};
     use crate::newtype::ZeroBuf;
-    use crate::traits::HkdfSha256;
+    use crate::traits::Machine;
     use chacha20::cipher::{Array, KeyIvInit, StreamCipher, StreamCipherSeek};
     use chacha20::{ChaCha20, Key};
 
-    impl<C> DtlsSuite for ChaCha20Poly1305Sha256<C>
-    where
-        ChaCha20Poly1305Sha256<C>: CipherSuite<KeyBytes = [u8; 32]>,
-    {
+    impl DtlsSuite for ChaCha20Poly1305Sha256 {
         const CIPHER_SUITE_ID: u16 = crate::consts::CIPHER_CHACHA20_POLY1305_SHA256;
         type Masker = ZeroBuf<32>;
 
-        fn derive_record_keys<H: HkdfSha256>(
+        fn derive_record_keys<H: Machine>(
+            machine: &mut H,
             traffic_secret: &Secret,
-        ) -> Result<RecordKeys<Self>, HkdfLabelError> {
-            let (key, iv) = dtls_traffic_keys::<H, 32>(traffic_secret)?;
-            Ok(RecordKeys { key, iv })
+        ) -> Result<RecordKeys<Self, H>, HkdfLabelError> {
+            let (key, iv) = dtls_traffic_keys::<_, 32>(machine, traffic_secret)?;
+            RecordKeys::import(machine, &*key, iv)
         }
 
-        fn derive_masker<H: HkdfSha256>(
+        fn derive_masker<H: Machine>(
+            machine: &mut H,
             traffic_secret: &Secret,
         ) -> Result<Self::Masker, HkdfLabelError> {
-            sn_key::<H, 32>(traffic_secret)
+            sn_key::<_, 32>(machine, traffic_secret)
         }
 
         fn mask_seq(masker: &Self::Masker, sample: &[u8; SN_SAMPLE_LEN], seq_bytes: &mut [u8]) {
@@ -445,9 +479,85 @@ mod tests {
         use super::*;
         use crate::aead::Aes128GcmSha256 as Suite;
         use crate::consts::CT_HANDSHAKE;
+        use crate::test_machine::OneHashAtATime;
 
-        fn epoch(b: u8) -> EpochKeys<Suite> {
-            EpochKeys::<Suite>::derive::<RustCrypto>(&secret(b)).unwrap()
+        fn epoch(b: u8) -> EpochKeys<Suite, RustCrypto> {
+            EpochKeys::<Suite, RustCrypto>::derive(&mut RustCrypto, &secret(b)).unwrap()
+        }
+
+        const HDR: SealHeader<'static> = SealHeader {
+            epoch: 3,
+            seq: 0,
+            seq_len: SeqNumLen::Two,
+            cid: None,
+        };
+        /// The unified header of `HDR`: flags, two sequence octets, length.
+        const HDR_LEN: usize = 5;
+
+        fn epoch_on(machine: &mut OneHashAtATime) -> EpochKeys<Suite, OneHashAtATime> {
+            EpochKeys::derive(machine, &secret(0x11)).unwrap()
+        }
+
+        #[test]
+        fn a_failed_seal_leaves_no_plaintext() {
+            let mut machine = OneHashAtATime {
+                fail_record_at: 1,
+                ..OneHashAtATime::default()
+            };
+            let ek = epoch_on(&mut machine);
+            let mut buf = [0xeeu8; 64];
+            assert_eq!(
+                ek.seal(
+                    &mut machine,
+                    HDR,
+                    b"plaintext",
+                    CT_APPLICATION_DATA,
+                    &mut buf
+                )
+                .err(),
+                Some(DtlsRecordError::Machine)
+            );
+            // The content and its type octet.
+            assert_eq!(buf[HDR_LEN..HDR_LEN + 10], [0u8; 10]);
+            ek.destroy(&mut machine);
+            assert_eq!((machine.keys_imported, machine.keys_destroyed), (1, 1));
+        }
+
+        /// The test machine leaves the buffer as it was when it fails an
+        /// open, so the zeros are the caller's.
+        #[test]
+        fn a_failed_open_leaves_nothing_of_the_record() {
+            let mut buf = [0u8; 64];
+            let len = epoch(0x11)
+                .seal(
+                    &mut RustCrypto,
+                    HDR,
+                    b"plaintext",
+                    CT_APPLICATION_DATA,
+                    &mut buf,
+                )
+                .unwrap()
+                .len();
+            let mut machine = OneHashAtATime {
+                fail_record_at: 1,
+                ..OneHashAtATime::default()
+            };
+            let ek = epoch_on(&mut machine);
+            assert_eq!(
+                ek.open(&mut machine, 0, 0, &mut buf[..len]).err(),
+                Some(DtlsRecordError::Aead)
+            );
+            assert_eq!(buf[HDR_LEN..len - TAG_LEN], [0u8; 10]);
+            ek.destroy(&mut machine);
+        }
+
+        #[test]
+        fn a_refused_key_fails_the_derivation() {
+            let mut machine = OneHashAtATime {
+                refuse_keys: true,
+                ..OneHashAtATime::default()
+            };
+            assert!(EpochKeys::<Suite, _>::derive(&mut machine, &secret(0x11)).is_err());
         }
 
         #[test]
@@ -463,10 +573,10 @@ mod tests {
                     cid: None,
                 };
                 let n = ek
-                    .seal(hdr, content, CT_APPLICATION_DATA, &mut buf)
+                    .seal(&mut RustCrypto, hdr, content, CT_APPLICATION_DATA, &mut buf)
                     .unwrap()
                     .len();
-                let opened = ek.open(0, 7, &mut buf[..n]).unwrap();
+                let opened = ek.open(&mut RustCrypto, 0, 7, &mut buf[..n]).unwrap();
                 assert_eq!(opened.content, content);
                 assert_eq!(opened.content_type, CT_APPLICATION_DATA);
                 assert_eq!(opened.seq, 7);
@@ -486,8 +596,13 @@ mod tests {
                 seq_len: SeqNumLen::Two,
                 cid: Some(&cid),
             };
-            let n = ek.seal(hdr, content, CT_HANDSHAKE, &mut buf).unwrap().len();
-            let opened = ek.open(cid.len(), 3, &mut buf[..n]).unwrap();
+            let n = ek
+                .seal(&mut RustCrypto, hdr, content, CT_HANDSHAKE, &mut buf)
+                .unwrap()
+                .len();
+            let opened = ek
+                .open(&mut RustCrypto, cid.len(), 3, &mut buf[..n])
+                .unwrap();
             assert_eq!(opened.content, content);
             assert_eq!(opened.seq, 3);
         }
@@ -498,7 +613,7 @@ mod tests {
             use aes_gcm::aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 
             let s = secret(0x22);
-            let ek = EpochKeys::<Suite>::derive::<RustCrypto>(&s).unwrap();
+            let ek = EpochKeys::<Suite, RustCrypto>::derive(&mut RustCrypto, &s).unwrap();
             let mut buf = [0u8; 128];
             // No CID, 16-bit seq: header is [first][seq_hi][seq_lo][len_hi][len_lo].
             let hdr = SealHeader {
@@ -507,10 +622,12 @@ mod tests {
                 seq_len: SeqNumLen::Two,
                 cid: None,
             };
-            let rec = ek.seal(hdr, b"xy", CT_APPLICATION_DATA, &mut buf).unwrap();
+            let rec = ek
+                .seal(&mut RustCrypto, hdr, b"xy", CT_APPLICATION_DATA, &mut buf)
+                .unwrap();
             let on_wire_seq = [rec[1], rec[2]];
 
-            let sn = crate::hkdf::sn_key::<RustCrypto, 16>(&s).unwrap();
+            let sn = crate::hkdf::sn_key::<_, 16>(&mut RustCrypto, &s).unwrap();
             let cipher = Aes128::new(&Array::from(*sn));
             let mut block = Array::from(<[u8; 16]>::try_from(&rec[5..21]).unwrap());
             cipher.encrypt_block(&mut block);
@@ -528,12 +645,18 @@ mod tests {
                 cid: None,
             };
             let n = ek
-                .seal(hdr, b"hello", CT_APPLICATION_DATA, &mut buf)
+                .seal(
+                    &mut RustCrypto,
+                    hdr,
+                    b"hello",
+                    CT_APPLICATION_DATA,
+                    &mut buf,
+                )
                 .unwrap()
                 .len();
             buf[n - 1] ^= 0x01;
             assert!(matches!(
-                ek.open(0, 1, &mut buf[..n]),
+                ek.open(&mut RustCrypto, 0, 1, &mut buf[..n]),
                 Err(DtlsRecordError::Aead)
             ));
         }
@@ -544,7 +667,7 @@ mod tests {
             let mut rec = [0u8; 32];
             rec[0] = CT_APPLICATION_DATA; // a TLS content type, not a unified header
             assert!(matches!(
-                ek.open(0, 0, &mut rec),
+                ek.open(&mut RustCrypto, 0, 0, &mut rec),
                 Err(DtlsRecordError::BadHeader)
             ));
         }
@@ -561,12 +684,12 @@ mod tests {
                 cid: Some(&cid),
             };
             let n = ek
-                .seal(hdr, b"hi", CT_APPLICATION_DATA, &mut buf)
+                .seal(&mut RustCrypto, hdr, b"hi", CT_APPLICATION_DATA, &mut buf)
                 .unwrap()
                 .len();
             // Opening without expecting a CID must not silently misparse.
             assert!(matches!(
-                ek.open(0, 1, &mut buf[..n]),
+                ek.open(&mut RustCrypto, 0, 1, &mut buf[..n]),
                 Err(DtlsRecordError::CidMismatch)
             ));
         }
@@ -576,7 +699,7 @@ mod tests {
     #[test]
     fn chacha_round_trips() {
         use crate::aead::ChaCha20Poly1305Sha256 as Suite;
-        let ek = EpochKeys::<Suite>::derive::<RustCrypto>(&secret(0x33)).unwrap();
+        let ek = EpochKeys::<Suite, RustCrypto>::derive(&mut RustCrypto, &secret(0x33)).unwrap();
         let mut buf = [0u8; 128];
         let content = b"chacha datagram";
         let hdr = SealHeader {
@@ -586,10 +709,10 @@ mod tests {
             cid: None,
         };
         let n = ek
-            .seal(hdr, content, CT_APPLICATION_DATA, &mut buf)
+            .seal(&mut RustCrypto, hdr, content, CT_APPLICATION_DATA, &mut buf)
             .unwrap()
             .len();
-        let opened = ek.open(0, 9, &mut buf[..n]).unwrap();
+        let opened = ek.open(&mut RustCrypto, 0, 9, &mut buf[..n]).unwrap();
         assert_eq!(opened.content, content);
         assert_eq!(opened.content_type, CT_APPLICATION_DATA);
         assert_eq!(opened.seq, 9);

@@ -2,7 +2,8 @@
 //! Buffer sizes live on [`super::Scratch`], not here.
 
 use crate::backends::{DerCert, RustCrypto};
-use crate::traits::{AeadBackend, CertParser, HkdfSha256, KxBackend, VerifierBackend};
+use crate::traits::verify_provider::VerifiesOn;
+use crate::traits::{CertParser, KxBackend, Machine};
 
 /// Compile-time suite policy. Each variant exists only when its
 /// corresponding `feature = "cipher-aes"` / `feature = "chacha20"`
@@ -21,19 +22,20 @@ pub enum ConfigSuitePolicy {
 }
 
 pub trait ClientConfig {
-    /// HKDF / SHA-256 backend.
-    type Hkdf: HkdfSha256;
+    /// The machine for the transcript hash, the key schedule and the record
+    /// AEAD. A stream holds one: a value of a software machine, or `&mut` a board's.
+    type Machine: Machine;
     /// Cert DER parser (extracts SAN, validity, subject pubkey).
     type CertParser: CertParser;
     /// Signature-verification backend covering every cert-signature algorithm
-    /// behind one type (see [`VerifierBackend`]).
-    type Verifiers: VerifierBackend;
-    /// AEAD record backend naming the cipher suite each TLS 1.3 record cipher
-    /// binds to (see [`AeadBackend`]).
-    type Aead: AeadBackend;
+    /// behind one type (see [`VerifierBackend`](crate::traits::VerifierBackend)).
+    /// Its verifiers are handed the machine, so one that verifies on it names
+    /// what the machine has to do (see [`VerifiesOn`]).
+    type Verifiers: VerifiesOn<Self::Machine>;
     /// Key-exchange backend naming the [`KxGroup`](crate::traits::KxGroup) for
-    /// each named group the build advertises (see [`KxBackend`]).
-    type Kx: KxBackend;
+    /// each named group the build advertises (see [`KxBackend`]). Its groups
+    /// are handed the machine too.
+    type Kx: KxBackend<Self::Machine>;
 
     const SUITES: ConfigSuitePolicy;
 }
@@ -43,10 +45,9 @@ pub trait ClientConfig {
 pub struct DefaultConfig;
 
 impl ClientConfig for DefaultConfig {
-    type Hkdf = RustCrypto;
+    type Machine = RustCrypto;
     type CertParser = DerCert;
     type Verifiers = RustCrypto;
-    type Aead = RustCrypto;
     type Kx = RustCrypto;
 
     #[cfg(all(feature = "cipher-aes", feature = "chacha20"))]

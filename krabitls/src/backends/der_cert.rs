@@ -21,17 +21,17 @@ const ML_DSA_65_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1
 const ML_DSA_87_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.3.19");
 
 /// `id-ecPublicKey` and the two supported namedCurves (RFC 5480).
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "ecdsa-certs")]
 const EC_PUBLIC_KEY_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "ecdsa-certs")]
 const SECP256R1_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "ecdsa-certs")]
 const SECP384R1_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
 
 /// SEC1 uncompressed-point byte lengths (`0x04 || X || Y`) per curve.
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "ecdsa-certs")]
 const P256_SEC1_LEN: usize = 65;
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "ecdsa-certs")]
 const P384_SEC1_LEN: usize = 97;
 
 const SAN_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.17");
@@ -45,15 +45,15 @@ const X509_V3: u8 = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpkiKind {
     Ed25519,
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "rsa-certs")]
     Rsa,
     /// ML-DSA, carrying the parameter set's required public-key byte length so
     /// the parse step can reject an OID/key-length mismatch.
     #[cfg(feature = "mldsa")]
     MlDsa(usize),
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "ecdsa-certs")]
     EcdsaP256,
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "ecdsa-certs")]
     EcdsaP384,
 }
 
@@ -163,7 +163,7 @@ impl CertParser for DerCert {
                     validity_der,
                 })
             }
-            #[cfg(feature = "rsa")]
+            #[cfg(feature = "rsa-certs")]
             SpkiKind::Rsa => {
                 let (modulus, exponent) = parse_rsa_pubkey(pk_bytes)?;
                 // Classify the outer sig alg so verify can pick PKCS#1-v1.5
@@ -194,27 +194,27 @@ impl CertParser for DerCert {
                     validity_der,
                 })
             }
-            #[cfg(feature = "ecdsa")]
+            #[cfg(feature = "ecdsa-certs")]
             SpkiKind::EcdsaP256 => {
                 ec_sec1_point(pk_bytes, P256_SEC1_LEN)?;
                 Ok(CertView::EcdsaP256 {
                     tbs: tbs_bytes,
                     signature: sig_bytes,
                     pubkey: pk_bytes,
-                    #[cfg(feature = "rsa")]
+                    #[cfg(feature = "rsa-certs")]
                     outer_sig_alg: classify_rsa_outer_sig_alg(outer_sig_alg_bytes)?,
                     san: san_bytes,
                     validity_der,
                 })
             }
-            #[cfg(feature = "ecdsa")]
+            #[cfg(feature = "ecdsa-certs")]
             SpkiKind::EcdsaP384 => {
                 ec_sec1_point(pk_bytes, P384_SEC1_LEN)?;
                 Ok(CertView::EcdsaP384 {
                     tbs: tbs_bytes,
                     signature: sig_bytes,
                     pubkey: pk_bytes,
-                    #[cfg(feature = "rsa")]
+                    #[cfg(feature = "rsa-certs")]
                     outer_sig_alg: classify_rsa_outer_sig_alg(outer_sig_alg_bytes)?,
                     san: san_bytes,
                     validity_der,
@@ -260,7 +260,7 @@ impl CertParser for DerCert {
 }
 
 /// Reject anything but a SEC1 uncompressed point (`0x04` prefix) of `expect_len`.
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "ecdsa-certs")]
 fn ec_sec1_point(pk_bytes: &[u8], expect_len: usize) -> Result<(), CertParseError> {
     if pk_bytes.len() != expect_len || pk_bytes.first() != Some(&0x04) {
         return Err(CertParseError::WrongEcdsaPubkey);
@@ -499,7 +499,7 @@ fn classify_spki_algorithm(alg_id_bytes: &[u8]) -> Result<SpkiKind, CertParseErr
         }
         return Ok(SpkiKind::Ed25519);
     }
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "rsa-certs")]
     if oid == RSA_ENCRYPTION_OID {
         // RFC 3279 §2.3.1: parameters MUST be NULL (explicit).
         require_explicit_null_params(&mut r)?;
@@ -524,7 +524,7 @@ fn classify_spki_algorithm(alg_id_bytes: &[u8]) -> Result<SpkiKind, CertParseErr
             return Ok(SpkiKind::MlDsa(pk_len));
         }
     }
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "ecdsa-certs")]
     if oid == EC_PUBLIC_KEY_OID {
         // RFC 5480 §2.1.1: parameters is the namedCurve OID.
         let curve = ObjectIdentifier::decode(&mut r).map_err(map_err)?;
@@ -542,7 +542,7 @@ fn classify_spki_algorithm(alg_id_bytes: &[u8]) -> Result<SpkiKind, CertParseErr
     Err(CertParseError::WrongAlgorithmOid)
 }
 
-#[cfg(feature = "rsa")]
+#[cfg(feature = "rsa-certs")]
 mod rsa {
     use super::*;
     use crate::traits::cert::RsaCertSigAlg;
@@ -688,7 +688,7 @@ mod rsa {
         Ok((modulus, exponent))
     }
 }
-#[cfg(feature = "rsa")]
+#[cfg(feature = "rsa-certs")]
 use rsa::{
     RSA_ENCRYPTION_OID, classify_rsa_outer_sig_alg, parse_rsa_pubkey, require_explicit_null_params,
 };

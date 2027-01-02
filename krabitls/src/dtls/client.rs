@@ -30,29 +30,32 @@ use crate::dtls::handshake::{
     CLIENT_HELLO_MSG_TYPE, ServerHelloKind, SigOffer, parse_ee_record_size_limit,
     parse_server_hello, write_client_hello,
 };
-use crate::dtls::keys::derive_handshake_keys;
+use crate::dtls::keys::{HandshakeKeys, derive_handshake_keys};
 use crate::dtls::reassembly::Reassembler;
-use crate::dtls::record::{DtlsSuite, EpochKeys, SealHeader, SeqNumLen, TAG_LEN};
+use crate::dtls::record::{DtlsRecordError, DtlsSuite, EpochKeys, SealHeader, SeqNumLen, TAG_LEN};
 use crate::dtls::replay::ReplayWindow;
 use crate::dtls::transport::DatagramTransport;
 use crate::hkdf::{
-    TranscriptHash, dtls_application_traffic_secrets, dtls_finished_mac, dtls_master_secret,
+    TranscriptError, TranscriptHash, dtls_application_traffic_secrets, dtls_finished_mac,
+    dtls_master_secret,
 };
 use crate::identity::verify_hostname;
 use crate::server_flight::{
-    extract_chain, parse_server_flight, verify_certificate_verify_with_prepared,
+    FlightError, extract_chain, parse_server_flight, verify_certificate_verify_with_prepared,
 };
+use crate::traits::verify_provider::VerifiesOn;
 use crate::traits::verify_strategy::{CertChainView, PreparedVerifier, VerifyStrategy};
-use crate::traits::{CertParser, HkdfSha256, KxGroup, VerifierBackend};
+use crate::traits::{CertParser, KxError, KxGroup, Machine};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 /// The two DTLS 1.3 epochs this driver produces after the handshake plus the
-/// per-epoch send/receive counters. Epoch 2 (handshake) keys are consumed during
-/// [`DtlsClient::connect`] and dropped; only the epoch-3 application keys live on.
-pub(crate) struct DtlsClient<S: DtlsSuite> {
-    client_app: EpochKeys<S>,
-    server_app: EpochKeys<S>,
+/// per-epoch send/receive counters. Epoch 2 (handshake) keys are destroyed
+/// during [`DtlsClient::connect`]; the epoch-3 application keys live on until
+/// [`discard`](Self::discard) gives them back to the machine.
+pub(crate) struct DtlsClient<S: DtlsSuite, H: Machine> {
+    client_app: EpochKeys<S, H>,
+    server_app: EpochKeys<S, H>,
     send_seq: u64,
     /// Monotonic hint for reconstructing the next inbound record's full sequence
     /// number from its truncated on-wire form; the replay window is the actual
@@ -99,7 +102,8 @@ pub enum DtlsClientError<E> {
     /// The server sent a HelloRetryRequest without a cookie, or a ServerHello
     /// missing its key share, or otherwise deviated from the expected flight.
     Handshake,
-    /// Key derivation failed (all-zero DH share or an HKDF error).
+    /// Key derivation failed: an all-zero DH share, an HKDF error, or a
+    /// machine that did not take a record key.
     KeySchedule,
     /// The caller-supplied RNG failed while generating the ephemeral key share.
     Rng,
@@ -117,6 +121,26 @@ pub enum DtlsClientError<E> {
     /// The application payload exceeds the peer's advertised record_size_limit
     /// (RFC 8449) — sending it would violate the negotiated limit.
     RecordSizeLimit,
+    /// The machine could not seal a record, or failed while verifying
+    /// CertificateVerify.
+    Machine,
+}
+
+impl<E> DtlsClientError<E> {
+    /// A record that could not be sealed: the machine's failure, or `other`
+    /// for a record the caller framed wrongly.
+    fn from_seal(e: DtlsRecordError, other: Self) -> Self {
+        match e {
+            DtlsRecordError::Machine => Self::Machine,
+            _ => other,
+        }
+    }
+}
+
+impl<E> From<TranscriptError> for DtlsClientError<E> {
+    fn from(_: TranscriptError) -> Self {
+        Self::KeySchedule
+    }
 }
 
 /// Total sends of a handshake flight before giving up (RFC 9147 §5.8): the
@@ -161,7 +185,7 @@ const MAX_FLIGHT_DATAGRAMS: usize = 256;
 /// length 32 (the SHA-256 digest size).
 const HRR_MESSAGE_HASH_HEADER: [u8; 4] = [0xFE, 0x00, 0x00, 0x20];
 
-impl<S: DtlsSuite> DtlsClient<S> {
+impl<S: DtlsSuite, H: Machine> DtlsClient<S, H> {
     /// Drive a full DTLS 1.3 handshake against the connected peer and return a
     /// client ready to carry application data. `strategy` decides trust in the
     /// server chain; `hostname`, when `Some`, is matched against the leaf SAN
@@ -171,9 +195,15 @@ impl<S: DtlsSuite> DtlsClient<S> {
     /// and `reasm_buf` is scratch for the fragment bodies before reassembly; both
     /// must be large enough for the whole flight (a few KiB for a typical
     /// certificate chain).
+    ///
+    /// The transcript hash, the key schedule and the records of the
+    /// handshake run on `machine`, one hash state at a time. A connected
+    /// client holds the two application keys until
+    /// [`discard`](Self::discard); a failed connect holds nothing.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn connect<T, H, V, B, Rng, P, X, const MAX_CHAIN: usize>(
+    pub(crate) fn connect<T, V, B, Rng, P, X, const MAX_CHAIN: usize>(
         transport: &mut T,
+        machine: &mut H,
         strategy: &V,
         hostname: Option<&str>,
         client_cid: Option<&[u8]>,
@@ -184,19 +214,79 @@ impl<S: DtlsSuite> DtlsClient<S> {
     ) -> Result<Self, DtlsClientError<T::Error>>
     where
         T: DatagramTransport,
-        H: HkdfSha256,
         V: VerifyStrategy<B>,
-        B: VerifierBackend,
+        B: VerifiesOn<H>,
         Rng: rand_core::TryCryptoRng + ?Sized,
         P: CertParser,
-        X: KxGroup,
+        X: KxGroup<H>,
+    {
+        let mut transcript = None;
+        let mut kx_secret = None;
+        let mut handshake_keys = None;
+        let connected = Self::handshake::<T, V, B, Rng, P, X, MAX_CHAIN>(
+            transport,
+            machine,
+            &mut transcript,
+            &mut kx_secret,
+            &mut handshake_keys,
+            strategy,
+            hostname,
+            client_cid,
+            rng,
+            client_random,
+            flight_buf,
+            reasm_buf,
+        );
+        if let Some(transcript) = transcript {
+            transcript.discard(machine);
+        }
+        if let Some(secret) = kx_secret {
+            X::discard(machine, secret);
+        }
+        if let Some(keys) = handshake_keys {
+            keys.destroy(machine);
+        }
+        connected
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handshake<T, V, B, Rng, P, X, const MAX_CHAIN: usize>(
+        transport: &mut T,
+        machine: &mut H,
+        // Filled once the first ClientHello is answered; the caller releases it.
+        open: &mut Option<TranscriptHash<H>>,
+        // Filled at the first ClientHello and emptied when the ServerHello is
+        // agreed; the caller discards what is left in it.
+        kx_secret: &mut Option<X::Secret>,
+        // Filled once the ServerHello is read; the caller destroys what is
+        // left in it.
+        handshake_keys: &mut Option<HandshakeKeys<S, H>>,
+        strategy: &V,
+        hostname: Option<&str>,
+        client_cid: Option<&[u8]>,
+        rng: &mut Rng,
+        client_random: &[u8; 32],
+        flight_buf: &mut [u8],
+        reasm_buf: &mut [u8],
+    ) -> Result<Self, DtlsClientError<T::Error>>
+    where
+        T: DatagramTransport,
+        V: VerifyStrategy<B>,
+        B: VerifiesOn<H>,
+        Rng: rand_core::TryCryptoRng + ?Sized,
+        P: CertParser,
+        X: KxGroup<H>,
     {
         // Ephemeral X25519 via the config's pluggable KX backend (`C::Kx::X25519`),
         // the same seam TLS uses — so a hardware accelerator handles the private
         // scalar here too. `kx_secret` holds it until the server share arrives.
         // DTLS 1.3 is X25519-only, so the 32-byte conversions below are infallible;
         // the error arms guard against a mis-wired non-X25519 group.
-        let (kx_secret, client_share) = X::generate(rng).map_err(|_| DtlsClientError::Rng)?;
+        let (secret, client_share) = X::generate(machine, rng).map_err(|e| match e {
+            KxError::Machine => DtlsClientError::Machine,
+            KxError::Rng | KxError::BadShare => DtlsClientError::Rng,
+        })?;
+        *kx_secret = Some(secret);
         let pub_key: [u8; 32] = client_share
             .as_slice()
             .try_into()
@@ -208,7 +298,6 @@ impl<S: DtlsSuite> DtlsClient<S> {
         // to outlive the reused receive buffer.
         let mut rbuf = [0u8; 2048];
         let mut ch_dgram = [0u8; HS_HEADER_LEN + 512 + 16];
-        let mut transcript = TranscriptHash::<H>::new();
 
         // --- CH1 -> HelloRetryRequest or a cookie-less ServerHello ---
         let mut ch1 = [0u8; 512];
@@ -238,7 +327,7 @@ impl<S: DtlsSuite> DtlsClient<S> {
         // The message_seq the client's Finished carries: it continues the
         // ClientHello numbering, so 2 after an HRR (CH1=0, CH2=1) but 1 on the
         // direct path (CH1=0, no CH2). DTLS has no client-auth messages here.
-        let (sh_len, retransmit_len, client_fin_msg_seq) = {
+        let (transcript, sh_len, retransmit_len, client_fin_msg_seq) = {
             let (first_body, _, _) = parse_hello_body::<T::Error>(&rbuf[..first_len])?;
             match parse_server_hello(first_body).map_err(|_| DtlsClientError::Handshake)? {
                 ServerHelloKind::Retry {
@@ -260,15 +349,27 @@ impl<S: DtlsSuite> DtlsClient<S> {
 
                     // HRR message-hash substitution: message_hash(H(CH1)) ‖ HRR.
                     let ch1_hash = {
-                        let mut t = TranscriptHash::<H>::new();
-                        t.update(&transcript_msg_header(CLIENT_HELLO_MSG_TYPE, ch1_len));
-                        t.update(&ch1[..ch1_len]);
-                        t.snapshot().map_err(|_| DtlsClientError::KeySchedule)?
+                        let mut t = TranscriptHash::new(machine)?;
+                        let fed = t
+                            .update(
+                                machine,
+                                &transcript_msg_header(CLIENT_HELLO_MSG_TYPE, ch1_len),
+                            )
+                            .and_then(|()| t.update(machine, &ch1[..ch1_len]));
+                        match fed {
+                            Ok(()) => t.finish(machine)?,
+                            Err(e) => {
+                                t.discard(machine);
+                                return Err(e.into());
+                            }
+                        }
                     };
-                    transcript.update(&HRR_MESSAGE_HASH_HEADER);
-                    transcript.update(ch1_hash.as_bytes());
-                    transcript.update(&transcript_msg_header(2, first_body.len()));
-                    transcript.update(first_body);
+                    // Opened only now: a machine may hold one hash at a time.
+                    let transcript = open.insert(TranscriptHash::new(machine)?);
+                    transcript.update(machine, &HRR_MESSAGE_HASH_HEADER)?;
+                    transcript.update(machine, ch1_hash.as_bytes())?;
+                    transcript.update(machine, &transcript_msg_header(2, first_body.len()))?;
+                    transcript.update(machine, first_body)?;
 
                     // --- CH2 (echo cookie) -> ServerHello ---
                     let mut ch2 = [0u8; 512];
@@ -291,16 +392,23 @@ impl<S: DtlsSuite> DtlsClient<S> {
                         &mut rbuf,
                         MAX_FLIGHT_ATTEMPTS,
                     )?;
-                    transcript.update(&transcript_msg_header(CLIENT_HELLO_MSG_TYPE, ch2_len));
-                    transcript.update(&ch2[..ch2_len]);
-                    (sh_len, ch2_rec_len, 2)
+                    transcript.update(
+                        machine,
+                        &transcript_msg_header(CLIENT_HELLO_MSG_TYPE, ch2_len),
+                    )?;
+                    transcript.update(machine, &ch2[..ch2_len])?;
+                    (transcript, sh_len, ch2_rec_len, 2)
                 }
                 ServerHelloKind::Hello { .. } => {
                     // No cookie round-trip: fold CH1 verbatim (no message_hash
                     // substitution) and take this first reply as the ServerHello.
-                    transcript.update(&transcript_msg_header(CLIENT_HELLO_MSG_TYPE, ch1_len));
-                    transcript.update(&ch1[..ch1_len]);
-                    (first_len, ch1_rec_len, 1)
+                    let transcript = open.insert(TranscriptHash::new(machine)?);
+                    transcript.update(
+                        machine,
+                        &transcript_msg_header(CLIENT_HELLO_MSG_TYPE, ch1_len),
+                    )?;
+                    transcript.update(machine, &ch1[..ch1_len])?;
+                    (transcript, first_len, ch1_rec_len, 1)
                 }
             }
         };
@@ -316,8 +424,8 @@ impl<S: DtlsSuite> DtlsClient<S> {
         let mut send_cid_len = 0usize;
         let (server_share, sh_seq, sh_trailing) = {
             let (sh_body, sh_seq, sh_trailing) = parse_hello_body::<T::Error>(&rbuf[..sh_len])?;
-            transcript.update(&transcript_msg_header(2, sh_body.len()));
-            transcript.update(sh_body);
+            transcript.update(machine, &transcript_msg_header(2, sh_body.len()))?;
+            transcript.update(machine, sh_body)?;
             let share = match parse_server_hello(sh_body).map_err(|_| DtlsClientError::Handshake)? {
                 ServerHelloKind::Hello {
                     selected_suite,
@@ -348,17 +456,23 @@ impl<S: DtlsSuite> DtlsClient<S> {
         // The encrypted flight's messages are numbered from one past ServerHello.
         let base_seq = sh_seq.wrapping_add(1);
 
-        let ikm = X::derive(kx_secret, &server_share).map_err(|_| DtlsClientError::KeySchedule)?;
+        let secret = kx_secret.take().ok_or(DtlsClientError::KeySchedule)?;
+        let ikm = X::derive(machine, secret, &server_share).map_err(|e| match e {
+            KxError::Machine => DtlsClientError::Machine,
+            KxError::Rng | KxError::BadShare => DtlsClientError::KeySchedule,
+        })?;
         let shared_secret: Zeroizing<[u8; 32]> = Zeroizing::new(
             ikm.as_slice()
                 .try_into()
                 .map_err(|_| DtlsClientError::KeySchedule)?,
         );
         let transcript_ch_sh = transcript
-            .snapshot()
+            .snapshot(machine)
             .map_err(|_| DtlsClientError::KeySchedule)?;
-        let hk = derive_handshake_keys::<S, H>(&shared_secret, &transcript_ch_sh)
-            .map_err(|_| DtlsClientError::KeySchedule)?;
+        let hk: &HandshakeKeys<S, H> = handshake_keys.insert(
+            derive_handshake_keys::<S, _>(machine, &shared_secret, &transcript_ch_sh)
+                .map_err(|_| DtlsClientError::KeySchedule)?,
+        );
 
         // --- decrypt the epoch-2 server flight, reassembling fragmented and/or
         // reordered handshake messages, then serialize it in `message_seq` order.
@@ -370,7 +484,8 @@ impl<S: DtlsSuite> DtlsClient<S> {
         // the ServerHello (epoch 0) datagram; feed those records before reading on.
         if sh_trailing > 0 {
             let start = sh_len - sh_trailing;
-            feed_epoch2_records::<S, T::Error>(
+            feed_epoch2_records::<S, H, T::Error>(
+                machine,
                 &hk.server,
                 recv_cid_len,
                 &mut rbuf[start..sh_len],
@@ -422,7 +537,8 @@ impl<S: DtlsSuite> DtlsClient<S> {
                     Err(_) => continue,
                 },
             };
-            feed_epoch2_records::<S, T::Error>(
+            feed_epoch2_records::<S, H, T::Error>(
+                machine,
                 &hk.server,
                 recv_cid_len,
                 &mut dg[start..n],
@@ -452,7 +568,7 @@ impl<S: DtlsSuite> DtlsClient<S> {
             .map_err(|_| DtlsClientError::Protocol)?;
         let mut slot: Option<PreparedVerifier<B>> = None;
         let trusted = strategy
-            .verify_chain(CertChainView { certs: &chain }, &mut slot)
+            .verify_chain(machine, CertChainView { certs: &chain }, &mut slot)
             .map_err(|_| DtlsClientError::StrategyRejected)?;
         let leaf_der = chain.first().copied().ok_or(DtlsClientError::Protocol)?;
         let leaf_view = P::parse(leaf_der).map_err(|_| DtlsClientError::Protocol)?;
@@ -463,43 +579,51 @@ impl<S: DtlsSuite> DtlsClient<S> {
             verify_hostname(&leaf_view, host).map_err(|_| DtlsClientError::HostnameMismatch)?;
         }
 
-        transcript.update(flight_view.ee_full);
+        transcript.update(machine, flight_view.ee_full)?;
         if let Some(creq) = flight_view.cert_request_full {
-            transcript.update(creq);
+            transcript.update(machine, creq)?;
         }
-        transcript.update(flight_view.cert_full);
+        transcript.update(machine, flight_view.cert_full)?;
         let th_after_cert = transcript
-            .snapshot()
+            .snapshot(machine)
             .map_err(|_| DtlsClientError::KeySchedule)?;
-        verify_certificate_verify_with_prepared::<B>(
+        verify_certificate_verify_with_prepared::<H, B>(
+            machine,
             trusted.prepared(),
             &th_after_cert,
             flight_view.cv_body,
         )
-        .map_err(|_| DtlsClientError::CertVerify)?;
-        transcript.update(flight_view.cv_full);
+        .map_err(|e| match e {
+            FlightError::CertVerifyMachine => DtlsClientError::Machine,
+            _ => DtlsClientError::CertVerify,
+        })?;
+        transcript.update(machine, flight_view.cv_full)?;
         let th_after_cv = transcript
-            .snapshot()
+            .snapshot(machine)
             .map_err(|_| DtlsClientError::KeySchedule)?;
 
         // Server Finished: recompute the verify-data with the DTLS schedule and
         // compare in constant time.
-        let expected_fin = dtls_finished_mac::<H>(&hk.server_hs_ts, &th_after_cv)
+        let expected_fin = dtls_finished_mac(machine, &hk.server_hs_ts, &th_after_cv)
             .map_err(|_| DtlsClientError::KeySchedule)?;
         if flight_view.fin_body.len() != expected_fin.len()
             || !bool::from(expected_fin[..].ct_eq(flight_view.fin_body))
         {
             return Err(DtlsClientError::CertVerify);
         }
-        transcript.update(flight_view.fin_full);
-        let th_server_fin = transcript
-            .snapshot()
+        transcript.update(machine, flight_view.fin_full)?;
+        // Nothing reads the transcript after this, so the machine's hash is
+        // free before the client Finished goes out.
+        let th_server_fin = open
+            .take()
+            .ok_or(DtlsClientError::KeySchedule)?
+            .finish(machine)
             .map_err(|_| DtlsClientError::KeySchedule)?;
 
         // --- client Finished (epoch 2). The server accepts a bare Finished when
         // it does not require client auth; its message_seq continues the
         // ClientHello numbering (2 after an HRR, else 1). ---
-        let fin_data = dtls_finished_mac::<H>(&hk.client_hs_ts, &th_server_fin)
+        let fin_data = dtls_finished_mac(machine, &hk.client_hs_ts, &th_server_fin)
             .map_err(|_| DtlsClientError::KeySchedule)?;
         let mut fin_msg = [0u8; HS_HEADER_LEN + 48];
         let fin_msg = write_hs_msg(&mut fin_msg, HS_FINISHED, client_fin_msg_seq, &fin_data[..])?;
@@ -507,6 +631,7 @@ impl<S: DtlsSuite> DtlsClient<S> {
         let sealed = hk
             .client
             .seal(
+                machine,
                 SealHeader {
                     epoch: 2,
                     seq: 0,
@@ -517,7 +642,7 @@ impl<S: DtlsSuite> DtlsClient<S> {
                 CT_HANDSHAKE,
                 &mut rec,
             )
-            .map_err(|_| DtlsClientError::Protocol)?;
+            .map_err(|e| DtlsClientError::from_seal(e, DtlsClientError::Protocol))?;
         // Retain the sealed Finished for retransmission before sending it.
         let mut fin_flight = [0u8; 128];
         let fin_flight_len = sealed.len();
@@ -539,6 +664,7 @@ impl<S: DtlsSuite> DtlsClient<S> {
         let ack_sealed = hk
             .client
             .seal(
+                machine,
                 SealHeader {
                     epoch: 2,
                     seq: 1,
@@ -549,21 +675,33 @@ impl<S: DtlsSuite> DtlsClient<S> {
                 CT_ACK,
                 &mut ack_rec,
             )
-            .map_err(|_| DtlsClientError::Protocol)?;
+            .map_err(|e| DtlsClientError::from_seal(e, DtlsClientError::Protocol))?;
         transport
             .send(ack_sealed)
             .map_err(DtlsClientError::Transport)?;
 
         // --- epoch-3 application keys ---
         let master =
-            dtls_master_secret::<H>(&hk.hs_secret).map_err(|_| DtlsClientError::KeySchedule)?;
-        let (c_ap, s_ap) = dtls_application_traffic_secrets::<H>(&master, &th_server_fin)
+            dtls_master_secret(machine, &hk.hs_secret).map_err(|_| DtlsClientError::KeySchedule)?;
+        let (c_ap, s_ap) = dtls_application_traffic_secrets(machine, &master, &th_server_fin)
             .map_err(|_| DtlsClientError::KeySchedule)?;
+        // The epoch-2 keys go before the epoch-3 ones arrive, so the machine
+        // holds two keys at most.
+        if let Some(keys) = handshake_keys.take() {
+            keys.destroy(machine);
+        }
+        let client_app =
+            EpochKeys::<S, H>::derive(machine, &c_ap).map_err(|_| DtlsClientError::KeySchedule)?;
+        let server_app = match EpochKeys::<S, H>::derive(machine, &s_ap) {
+            Ok(keys) => keys,
+            Err(_) => {
+                client_app.destroy(machine);
+                return Err(DtlsClientError::KeySchedule);
+            }
+        };
         Ok(Self {
-            client_app: EpochKeys::<S>::derive::<H>(&c_ap)
-                .map_err(|_| DtlsClientError::KeySchedule)?,
-            server_app: EpochKeys::<S>::derive::<H>(&s_ap)
-                .map_err(|_| DtlsClientError::KeySchedule)?,
+            client_app,
+            server_app,
             send_seq: 0,
             recv_hint: 0,
             server_replay: ReplayWindow::new(),
@@ -579,10 +717,18 @@ impl<S: DtlsSuite> DtlsClient<S> {
         })
     }
 
+    /// Give the application keys back to the machine, in place. Nothing is
+    /// sent or received after this.
+    pub(crate) fn discard(&mut self, machine: &mut H) {
+        self.client_app.release(machine);
+        self.server_app.release(machine);
+    }
+
     /// Seal `payload` as an epoch-3 application_data record and send it.
     pub(crate) fn send<T>(
         &mut self,
         transport: &mut T,
+        machine: &mut H,
         payload: &[u8],
         out: &mut [u8],
     ) -> Result<(), DtlsClientError<T::Error>>
@@ -600,6 +746,7 @@ impl<S: DtlsSuite> DtlsClient<S> {
         let sealed = self
             .client_app
             .seal(
+                machine,
                 SealHeader {
                     epoch: 3,
                     seq: self.send_seq,
@@ -610,7 +757,7 @@ impl<S: DtlsSuite> DtlsClient<S> {
                 CT_APPLICATION_DATA,
                 out,
             )
-            .map_err(|_| DtlsClientError::BufferTooSmall)?;
+            .map_err(|e| DtlsClientError::from_seal(e, DtlsClientError::BufferTooSmall))?;
         // The sequence number is spent once sealed: a transport may have put the
         // datagram on the wire before reporting an error, and sealing another
         // payload under the same number would reuse the AEAD nonce.
@@ -628,6 +775,7 @@ impl<S: DtlsSuite> DtlsClient<S> {
     pub(crate) fn recv<T>(
         &mut self,
         transport: &mut T,
+        machine: &mut H,
         buf: &mut [u8],
     ) -> Result<Option<usize>, DtlsClientError<T::Error>>
     where
@@ -676,10 +824,12 @@ impl<S: DtlsSuite> DtlsClient<S> {
                     }
                     break;
                 }
-                let Ok(opened) =
-                    self.server_app
-                        .open(self.recv_cid_len, self.recv_hint, &mut dg[pos..n])
-                else {
+                let Ok(opened) = self.server_app.open(
+                    machine,
+                    self.recv_cid_len,
+                    self.recv_hint,
+                    &mut dg[pos..n],
+                ) else {
                     // Injected/garbage record: its length is unknown, so stop
                     // walking this datagram.
                     break;
@@ -797,8 +947,10 @@ fn is_ciphertext_record(first: u8) -> bool {
 /// number of every authenticated record so the flight can be ACKed by what was
 /// actually received rather than a running count. Stops at the first
 /// non-ciphertext record (e.g. a coalesced epoch-0 retransmit or trailing padding).
-fn feed_epoch2_records<S: DtlsSuite, E>(
-    server_keys: &EpochKeys<S>,
+#[allow(clippy::too_many_arguments)]
+fn feed_epoch2_records<S: DtlsSuite, H: Machine, E>(
+    machine: &mut H,
+    server_keys: &EpochKeys<S, H>,
     cid_len: usize,
     records: &mut [u8],
     reasm: &mut Reassembler<MAX_FLIGHT_MSGS, MAX_MSG_FRAGS>,
@@ -813,7 +965,8 @@ fn feed_epoch2_records<S: DtlsSuite, E>(
         if !is_ciphertext_record(records[rec_pos]) {
             break;
         }
-        let Ok(opened) = server_keys.open(cid_len, *next_seq, &mut records[rec_pos..n]) else {
+        let Ok(opened) = server_keys.open(machine, cid_len, *next_seq, &mut records[rec_pos..n])
+        else {
             // A record that fails to decrypt — injected junk, or a corrupt or
             // truncated coalesced tail — is not fatal: stop walking this datagram
             // and let the caller wait for or retransmit the flight.
@@ -895,7 +1048,29 @@ fn transcript_msg_header(msg_type: u8, len: usize) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "cipher-aes")]
+    use crate::aead::Aes128GcmSha256;
+    #[cfg(all(
+        feature = "cipher-aes",
+        not(feature = "rsa"),
+        not(feature = "ecdsa-certs")
+    ))]
+    use crate::backends::PinnedPubkeyOwned;
+    #[cfg(feature = "cipher-aes")]
+    use crate::backends::{DerCert, PinOrSelfSigned, RustCrypto};
+    #[cfg(feature = "cipher-aes")]
+    use crate::dtls::DtlsStream;
     use crate::dtls::transport::UdpTransport;
+    #[cfg(all(
+        feature = "cipher-aes",
+        not(feature = "rsa"),
+        not(feature = "ecdsa-certs")
+    ))]
+    use crate::test_machine::MachineFaults;
+    #[cfg(feature = "cipher-aes")]
+    use crate::test_machine::{Lent, OneHashAtATime};
+    #[cfg(feature = "cipher-aes")]
+    use crate::traits::verify_strategy::SafeStrategy;
     use std::net::UdpSocket;
     use std::time::Duration;
 
@@ -927,7 +1102,9 @@ mod tests {
     #[ignore = "needs a live DTLS 1.3 server (set KRABITLS_DTLS_PORT)"]
     fn live_client_round_trips_app_data() {
         use crate::aead::Aes128GcmSha256 as Suite;
-        use crate::backends::{DerCert, PinOrSelfSigned, PinnedPubkeyOwned, RustCrypto};
+        use crate::backends::PinnedPubkeyOwned;
+        #[cfg(feature = "cipher-aes")]
+        use crate::backends::{DerCert, PinOrSelfSigned, RustCrypto};
         use crate::traits::verify_strategy::SafeStrategy;
 
         let port: u16 = std::env::var("KRABITLS_DTLS_PORT")
@@ -950,9 +1127,8 @@ mod tests {
 
         let mut flight_buf = [0u8; 4096];
         let mut reasm_buf = [0u8; 4096];
-        let mut client = DtlsClient::<Suite>::connect::<
+        let mut client = DtlsClient::<Suite, _>::connect::<
             _,
-            RustCrypto,
             _,
             RustCrypto,
             _,
@@ -961,6 +1137,7 @@ mod tests {
             4,
         >(
             &mut transport,
+            &mut RustCrypto,
             &strategy,
             None,
             None,
@@ -973,7 +1150,12 @@ mod tests {
 
         let mut out = [0u8; 128];
         client
-            .send(&mut transport, b"hello from krabitls", &mut out)
+            .send(
+                &mut transport,
+                &mut RustCrypto,
+                b"hello from krabitls",
+                &mut out,
+            )
             .expect("app data sends");
 
         // `recv` skips the server's post-handshake records internally, so the
@@ -982,7 +1164,7 @@ mod tests {
         // is asserted, not the content.)
         let mut buf = [0u8; 256];
         let reply = client
-            .recv(&mut transport, &mut buf)
+            .recv(&mut transport, &mut RustCrypto, &mut buf)
             .expect("recv succeeds")
             .expect("an application_data reply, not a timeout");
         assert!(reply > 0, "decrypted a non-empty application_data reply");
@@ -1011,9 +1193,8 @@ mod tests {
 
         let mut flight_buf = [0u8; 4096];
         let mut reasm_buf = [0u8; 4096];
-        DtlsClient::<Suite>::connect::<
+        DtlsClient::<Suite, _>::connect::<
             _,
-            RustCrypto,
             _,
             RustCrypto,
             _,
@@ -1022,6 +1203,7 @@ mod tests {
             4,
         >(
             &mut transport,
+            &mut RustCrypto,
             &strategy,
             None,
             None,
@@ -1041,7 +1223,9 @@ mod tests {
     #[ignore = "needs a CID-enabled DTLS 1.3 server (server --cid + KRABITLS_DTLS_PORT)"]
     fn live_handshake_with_connection_id() {
         use crate::aead::Aes128GcmSha256 as Suite;
-        use crate::backends::{DerCert, PinOrSelfSigned, PinnedPubkeyOwned, RustCrypto};
+        use crate::backends::PinnedPubkeyOwned;
+        #[cfg(feature = "cipher-aes")]
+        use crate::backends::{DerCert, PinOrSelfSigned, RustCrypto};
         use crate::traits::verify_strategy::SafeStrategy;
 
         let port: u16 = std::env::var("KRABITLS_DTLS_PORT")
@@ -1062,9 +1246,8 @@ mod tests {
 
         let mut flight_buf = [0u8; 8192];
         let mut reasm_buf = [0u8; 8192];
-        let mut client = DtlsClient::<Suite>::connect::<
+        let mut client = DtlsClient::<Suite, _>::connect::<
             _,
-            RustCrypto,
             _,
             RustCrypto,
             _,
@@ -1073,6 +1256,7 @@ mod tests {
             4,
         >(
             &mut transport,
+            &mut RustCrypto,
             &strategy,
             None,
             Some(b"cl01"),
@@ -1086,11 +1270,11 @@ mod tests {
         // Epoch-3 app data now rides CID-tagged records in both directions.
         let mut out = [0u8; 128];
         client
-            .send(&mut transport, b"hello over cid", &mut out)
+            .send(&mut transport, &mut RustCrypto, b"hello over cid", &mut out)
             .expect("app data sends");
         let mut buf = [0u8; 256];
         let reply = client
-            .recv(&mut transport, &mut buf)
+            .recv(&mut transport, &mut RustCrypto, &mut buf)
             .expect("recv succeeds")
             .expect("an application_data reply, not a timeout");
         assert!(reply > 0, "decrypted a non-empty application_data reply");
@@ -1107,7 +1291,9 @@ mod tests {
     #[ignore = "needs a small-MTU DTLS 1.3 server (KRABITLS_DTLS_PORT + server MTU)"]
     fn live_handshake_over_fragmented_flight() {
         use crate::aead::Aes128GcmSha256 as Suite;
-        use crate::backends::{DerCert, PinOrSelfSigned, PinnedPubkeyOwned, RustCrypto};
+        use crate::backends::PinnedPubkeyOwned;
+        #[cfg(feature = "cipher-aes")]
+        use crate::backends::{DerCert, PinOrSelfSigned, RustCrypto};
         use crate::traits::verify_strategy::SafeStrategy;
 
         let port: u16 = std::env::var("KRABITLS_DTLS_PORT")
@@ -1128,9 +1314,8 @@ mod tests {
 
         let mut flight_buf = [0u8; 8192];
         let mut reasm_buf = [0u8; 8192];
-        let mut client = DtlsClient::<Suite>::connect::<
+        let mut client = DtlsClient::<Suite, _>::connect::<
             _,
-            RustCrypto,
             _,
             RustCrypto,
             _,
@@ -1139,6 +1324,7 @@ mod tests {
             4,
         >(
             &mut transport,
+            &mut RustCrypto,
             &strategy,
             None,
             None,
@@ -1151,11 +1337,16 @@ mod tests {
 
         let mut out = [0u8; 128];
         client
-            .send(&mut transport, b"hello over fragments", &mut out)
+            .send(
+                &mut transport,
+                &mut RustCrypto,
+                b"hello over fragments",
+                &mut out,
+            )
             .expect("app data sends");
         let mut buf = [0u8; 256];
         let reply = client
-            .recv(&mut transport, &mut buf)
+            .recv(&mut transport, &mut RustCrypto, &mut buf)
             .expect("recv succeeds")
             .expect("an application_data reply, not a timeout");
         assert!(reply > 0, "decrypted a non-empty application_data reply");
@@ -1209,9 +1400,8 @@ mod tests {
         let strategy = SafeStrategy::<_, DerCert>::new(PinOrSelfSigned::self_signed());
         let mut flight_buf = [0u8; 2048];
         let mut reasm_buf = [0u8; 2048];
-        let res = DtlsClient::<Suite>::connect::<
+        let res = DtlsClient::<Suite, _>::connect::<
             _,
-            RustCrypto,
             _,
             RustCrypto,
             _,
@@ -1220,6 +1410,7 @@ mod tests {
             4,
         >(
             &mut transport,
+            &mut RustCrypto,
             &strategy,
             None,
             None,
@@ -1243,6 +1434,489 @@ mod tests {
         );
     }
 
+    /// The handshake against [`retry_transport`] on `machine`.
+    #[cfg(feature = "cipher-aes")]
+    fn retry_then_silence(machine: &mut OneHashAtATime) -> DtlsClientError<()> {
+        retry_then_silence_on::<crate::backends::rustcrypto::X25519Group>(machine)
+    }
+
+    #[cfg(feature = "cipher-aes")]
+    fn retry_then_silence_on<X: KxGroup<OneHashAtATime>>(
+        machine: &mut OneHashAtATime,
+    ) -> DtlsClientError<()> {
+        let mut transport = retry_transport();
+        let strategy = SafeStrategy::<_, DerCert>::new(PinOrSelfSigned::self_signed());
+        let mut flight_buf = [0u8; 2048];
+        let mut reasm_buf = [0u8; 2048];
+        let res = DtlsClient::<Aes128GcmSha256, _>::connect::<_, _, RustCrypto, _, DerCert, X, 4>(
+            &mut transport,
+            machine,
+            &strategy,
+            None,
+            None,
+            &mut FixedRng(0x42),
+            &[0x77u8; 32],
+            &mut flight_buf,
+            &mut reasm_buf,
+        );
+        match res {
+            Err(e) => e,
+            Ok(_) => panic!("the server flight never arrives"),
+        }
+    }
+
+    /// A captured HelloRetryRequest then ServerHello, then silence.
+    #[cfg(feature = "cipher-aes")]
+    fn retry_transport() -> QueueTransport {
+        const HRR: &str = "16fefd00000000000000000083020000770000000000000077fefdcf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c00130100004f002b0002fefc002c0045004320e33ec347cc57f35d058d68cba061f15deb179939f01fc2cdcbed463b284063891301a8a3d91799f0bbbd8c869def24e56b09b8148fd752a866cafd3e4a458bf1918e";
+        const SH: &str = "16fefd00000000000000010062020000560001000000000056fefd24ed4dc49e4a797e5705a6434a563d1c04569128adcef7d4e79b5c88e235ee2300130100002e00330024001d0020b748adf1b22ecfdc07de16ac75c0f8e90d8c6b7215cf67edd9096a12e39b4f0f002b0002fefc";
+        let unhex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+
+        QueueTransport {
+            inbound: [unhex(HRR), unhex(SH)].into(),
+        }
+    }
+
+    /// A captured handshake, whole: HelloRetryRequest, ServerHello, the four
+    /// records of the encrypted flight, then the server's ACK and its reply
+    /// to an application record. It answers a ClientHello that
+    /// offers Ed25519 alone, so a build that offers more cannot replay it.
+    #[cfg(all(
+        feature = "cipher-aes",
+        not(feature = "rsa"),
+        not(feature = "ecdsa-certs")
+    ))]
+    fn captured_transport() -> QueueTransport {
+        let unhex = |file: &str| -> Vec<u8> {
+            let hex: String = file.lines().filter(|l| !l.starts_with('#')).collect();
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        QueueTransport {
+            inbound: [
+                include_str!("../../../testdata/packets_dtls/001_s2c_HelloRetryRequest.hex"),
+                include_str!("../../../testdata/packets_dtls/002_s2c_ServerHello.hex"),
+                include_str!("../../../testdata/packets_dtls/003_s2c_EncryptedExtensions.hex"),
+                include_str!("../../../testdata/packets_dtls/004_s2c_Certificate.hex"),
+                include_str!("../../../testdata/packets_dtls/005_s2c_CertificateVerify.hex"),
+                include_str!("../../../testdata/packets_dtls/006_s2c_Finished.hex"),
+                include_str!("../../../testdata/packets_dtls/007_s2c_Ack.hex"),
+                include_str!("../../../testdata/packets_dtls/008_s2c_AppData_reply.hex"),
+            ]
+            .map(unhex)
+            .into(),
+        }
+    }
+
+    /// What the captured server answers an application record with.
+    #[cfg(all(
+        feature = "cipher-aes",
+        not(feature = "rsa"),
+        not(feature = "ecdsa-certs")
+    ))]
+    const SERVER_REPLY: &[u8] = b"I hear you fa shizzle!";
+
+    /// The key the captured server's leaf carries.
+    #[cfg(all(
+        feature = "cipher-aes",
+        not(feature = "rsa"),
+        not(feature = "ecdsa-certs")
+    ))]
+    fn captured_pin() -> SafeStrategy<PinOrSelfSigned, DerCert> {
+        SafeStrategy::new(PinOrSelfSigned::pinned(PinnedPubkeyOwned::ed25519([
+            0x23, 0xaa, 0x4d, 0x60, 0x50, 0xe0, 0x13, 0xd3, 0x3a, 0xed, 0xab, 0xf6, 0xa9, 0xcc,
+            0x4a, 0xfe, 0xd7, 0x4d, 0x2f, 0xd2, 0x5b, 0x1a, 0x10, 0x05, 0xef, 0x5a, 0x41, 0x25,
+            0xce, 0x1b, 0x53, 0x78,
+        ])))
+    }
+
+    /// The client's half is fixed by the RNG and the client random, so the
+    /// capture replays.
+    #[cfg(all(
+        feature = "cipher-aes",
+        not(feature = "rsa"),
+        not(feature = "ecdsa-certs")
+    ))]
+    fn captured_handshake(
+        machine: &mut OneHashAtATime,
+    ) -> Result<DtlsClient<Aes128GcmSha256, OneHashAtATime>, DtlsClientError<()>> {
+        captured_handshake_verified_by::<RustCrypto>(machine)
+    }
+
+    #[cfg(all(
+        feature = "cipher-aes",
+        not(feature = "rsa"),
+        not(feature = "ecdsa-certs")
+    ))]
+    fn captured_handshake_verified_by<B: VerifiesOn<OneHashAtATime>>(
+        machine: &mut OneHashAtATime,
+    ) -> Result<DtlsClient<Aes128GcmSha256, OneHashAtATime>, DtlsClientError<()>> {
+        captured_handshake_on::<B, crate::backends::rustcrypto::X25519Group>(machine)
+    }
+
+    #[cfg(all(
+        feature = "cipher-aes",
+        not(feature = "rsa"),
+        not(feature = "ecdsa-certs")
+    ))]
+    fn captured_handshake_on<B: VerifiesOn<OneHashAtATime>, X: KxGroup<OneHashAtATime>>(
+        machine: &mut OneHashAtATime,
+    ) -> Result<DtlsClient<Aes128GcmSha256, OneHashAtATime>, DtlsClientError<()>> {
+        let mut transport = captured_transport();
+        let mut flight_buf = [0u8; 4096];
+        let mut reasm_buf = [0u8; 4096];
+        DtlsClient::<Aes128GcmSha256, _>::connect::<_, _, B, _, DerCert, X, 4>(
+            &mut transport,
+            machine,
+            &captured_pin(),
+            None,
+            None,
+            &mut FixedRng(0x42),
+            &[0x77u8; 32],
+            &mut flight_buf,
+            &mut reasm_buf,
+        )
+    }
+
+    #[cfg(all(
+        feature = "cipher-aes",
+        not(feature = "rsa"),
+        not(feature = "ecdsa-certs")
+    ))]
+    #[test]
+    fn a_machine_failure_in_certificate_verify_is_not_a_bad_signature() {
+        let mut machine = OneHashAtATime::default();
+        assert!(matches!(
+            captured_handshake_verified_by::<MachineFaults<RustCrypto>>(&mut machine),
+            Err(DtlsClientError::Machine)
+        ));
+        assert!(!machine.open);
+        assert_eq!(machine.keys_imported, machine.keys_destroyed);
+    }
+
+    #[cfg(all(
+        feature = "cipher-aes",
+        not(feature = "rsa"),
+        not(feature = "ecdsa-certs")
+    ))]
+    #[test]
+    fn x25519_on_the_machine_gives_every_secret_back() {
+        type OnMachine = crate::backends::CryptoHalX25519Group;
+        let mut machine = OneHashAtATime::default();
+        let mut client = captured_handshake_on::<RustCrypto, OnMachine>(&mut machine)
+            .ok()
+            .unwrap();
+        client.discard(&mut machine);
+        assert_eq!((machine.secrets_generated, machine.secrets_agreed), (1, 1));
+
+        let calls = machine.calls;
+        for fail_at in 1..=calls {
+            let mut machine = OneHashAtATime {
+                fail_at,
+                ..OneHashAtATime::default()
+            };
+            assert!(captured_handshake_on::<RustCrypto, OnMachine>(&mut machine).is_err());
+            assert!(machine.holds_no_secret(), "call {fail_at}");
+        }
+        for fail_key_exchange_at in 1..=2 {
+            let mut machine = OneHashAtATime {
+                fail_key_exchange_at,
+                ..OneHashAtATime::default()
+            };
+            assert!(matches!(
+                captured_handshake_on::<RustCrypto, OnMachine>(&mut machine),
+                Err(DtlsClientError::Machine)
+            ));
+            assert!(
+                machine.holds_no_secret(),
+                "key exchange {fail_key_exchange_at}"
+            );
+            assert!(!machine.open);
+        }
+    }
+
+    #[cfg(feature = "cipher-aes")]
+    #[test]
+    fn a_handshake_abandoned_after_the_server_hello_has_agreed_its_secret() {
+        let mut machine = OneHashAtATime::default();
+        retry_then_silence_on::<crate::backends::CryptoHalX25519Group>(&mut machine);
+        assert_eq!((machine.secrets_generated, machine.secrets_agreed), (1, 1));
+        assert!(machine.holds_no_secret());
+    }
+
+    #[cfg(feature = "cipher-aes")]
+    #[test]
+    fn a_server_that_never_answers_gets_the_secret_given_back() {
+        let mut transport = RecordingTransport {
+            inbound: std::collections::VecDeque::new(),
+            sent: Vec::new(),
+        };
+        let strategy = SafeStrategy::<_, DerCert>::new(PinOrSelfSigned::self_signed());
+        let mut flight_buf = [0u8; 2048];
+        let mut reasm_buf = [0u8; 2048];
+        let mut machine = OneHashAtATime::default();
+        let res = DtlsClient::<Aes128GcmSha256, _>::connect::<
+            _,
+            _,
+            RustCrypto,
+            _,
+            DerCert,
+            crate::backends::CryptoHalX25519Group,
+            4,
+        >(
+            &mut transport,
+            &mut machine,
+            &strategy,
+            None,
+            None,
+            &mut FixedRng(0x42),
+            &[0x77u8; 32],
+            &mut flight_buf,
+            &mut reasm_buf,
+        );
+        assert!(matches!(res, Err(DtlsClientError::Timeout)));
+        assert_eq!(
+            (machine.secrets_generated, machine.secrets_discarded),
+            (1, 1)
+        );
+    }
+
+    #[cfg(all(
+        feature = "cipher-aes",
+        not(feature = "rsa"),
+        not(feature = "ecdsa-certs")
+    ))]
+    #[test]
+    fn a_failure_of_any_machine_call_in_a_full_handshake_releases_the_hash() {
+        let mut machine = OneHashAtATime::default();
+        let mut client = captured_handshake(&mut machine).ok().unwrap();
+        // The hash of the first ClientHello, then the transcript.
+        assert_eq!(machine.opened, 2);
+        assert!(!machine.open);
+        // The connected client holds its two application keys; the two of
+        // the handshake went before those arrived.
+        assert_eq!((machine.keys_imported, machine.keys_destroyed), (4, 2));
+        assert_eq!(machine.most_keys_held, 2);
+        client.discard(&mut machine);
+        assert_eq!(machine.keys_destroyed, 4);
+
+        let calls = machine.calls;
+        for fail_at in 1..=calls {
+            let mut machine = OneHashAtATime {
+                fail_at,
+                ..OneHashAtATime::default()
+            };
+            assert!(
+                matches!(
+                    captured_handshake(&mut machine),
+                    Err(DtlsClientError::KeySchedule)
+                ),
+                "call {fail_at}"
+            );
+            assert!(!machine.open, "call {fail_at} left a hash open");
+            assert_eq!(
+                machine.keys_imported, machine.keys_destroyed,
+                "call {fail_at}"
+            );
+        }
+    }
+
+    #[cfg(all(
+        feature = "cipher-aes",
+        not(feature = "rsa"),
+        not(feature = "ecdsa-certs")
+    ))]
+    #[test]
+    fn a_refused_key_in_a_full_handshake_releases_the_hash_and_the_keys_held() {
+        for refuse_key_at in 1..=4 {
+            let mut machine = OneHashAtATime {
+                refuse_key_at,
+                ..OneHashAtATime::default()
+            };
+            assert!(
+                matches!(
+                    captured_handshake(&mut machine),
+                    Err(DtlsClientError::KeySchedule)
+                ),
+                "key {refuse_key_at}"
+            );
+            assert!(!machine.open, "key {refuse_key_at} left a hash open");
+            assert_eq!(
+                machine.keys_imported, machine.keys_destroyed,
+                "key {refuse_key_at}"
+            );
+        }
+    }
+
+    #[cfg(all(
+        feature = "cipher-aes",
+        not(feature = "rsa"),
+        not(feature = "ecdsa-certs")
+    ))]
+    #[test]
+    fn a_failed_record_in_a_full_handshake_releases_the_hash_and_its_key() {
+        // The four records of the server's flight, the client Finished and
+        // its ACK.
+        for fail_record_at in 1..=6 {
+            let mut machine = OneHashAtATime {
+                fail_record_at,
+                ..OneHashAtATime::default()
+            };
+            let failed = captured_handshake(&mut machine).err();
+            // A record the machine will not open is dropped like a forged
+            // one; a record it will not seal is the machine's failure.
+            if fail_record_at > 4 {
+                assert!(
+                    matches!(failed, Some(DtlsClientError::Machine)),
+                    "record {fail_record_at}"
+                );
+            } else {
+                assert!(failed.is_some(), "record {fail_record_at}");
+            }
+            assert!(!machine.open, "record {fail_record_at} left a hash open");
+            assert_eq!(machine.keys_imported, machine.keys_destroyed);
+        }
+    }
+
+    #[cfg(all(
+        feature = "cipher-aes",
+        not(feature = "rsa"),
+        not(feature = "ecdsa-certs")
+    ))]
+    #[test]
+    fn a_connected_client_reports_a_record_its_machine_cannot_seal() {
+        let mut machine = OneHashAtATime::default();
+        let mut client = captured_handshake(&mut machine).ok().unwrap();
+        machine.fail_record_at = machine.records + 1;
+        let mut transport = captured_transport();
+        let mut out = [0u8; 64];
+        assert!(matches!(
+            client.send(&mut transport, &mut machine, b"ping", &mut out),
+            Err(DtlsClientError::Machine)
+        ));
+        client.discard(&mut machine);
+        assert_eq!(machine.keys_imported, machine.keys_destroyed);
+    }
+
+    /// The transcript is finished on the server Finished, so every later
+    /// call is a key derivation and the machine has no hash open for it.
+    #[cfg(all(
+        feature = "cipher-aes",
+        not(feature = "rsa"),
+        not(feature = "ecdsa-certs")
+    ))]
+    #[test]
+    fn the_hash_is_released_before_the_client_finished_is_built() {
+        let mut machine = OneHashAtATime::default();
+        assert!(captured_handshake(&mut machine).is_ok());
+        assert!(machine.since_release > 0);
+        assert_eq!(machine.hashing_since_release, 0);
+    }
+
+    #[cfg(all(
+        feature = "cipher-aes",
+        not(feature = "rsa"),
+        not(feature = "ecdsa-certs")
+    ))]
+    #[test]
+    fn an_open_stream_keeps_a_lent_machine_for_its_records() {
+        let mut machine = OneHashAtATime::default();
+        let mut flight_buf = [0u8; 4096];
+        let mut reasm_buf = [0u8; 4096];
+        let mut stream = DtlsStream::<_, Lent>::connect_on::<_, _, 4>(
+            &mut machine,
+            captured_transport(),
+            &captured_pin(),
+            None,
+            None,
+            &mut FixedRng(0x42),
+            &[0x77u8; 32],
+            &mut flight_buf,
+            &mut reasm_buf,
+        )
+        .expect("the captured handshake completes");
+        let mut out = [0u8; 64];
+        stream.send(b"ping", &mut out).expect("the record is sent");
+        let mut reply = [0u8; 64];
+        let len = stream
+            .recv(&mut reply)
+            .expect("the reply is opened")
+            .expect("a reply arrived");
+        assert_eq!(&reply[..len], SERVER_REPLY);
+        // The stream's type names the borrow, so the machine is read after it.
+        drop(stream);
+        assert_eq!(machine.opened, 2);
+        assert!(!machine.open);
+        // The four records of the server's flight, the client Finished, its
+        // ACK and the application record; then the server's ACK and reply.
+        assert_eq!(machine.records, 9);
+        assert_eq!((machine.keys_imported, machine.keys_destroyed), (4, 4));
+        assert_eq!(machine.most_keys_held, 2);
+    }
+
+    #[cfg(feature = "cipher-aes")]
+    #[test]
+    fn the_stream_gives_a_lent_machine_back() {
+        let mut machine = OneHashAtATime::default();
+        let strategy = SafeStrategy::<_, DerCert>::new(PinOrSelfSigned::self_signed());
+        let mut flight_buf = [0u8; 2048];
+        let mut reasm_buf = [0u8; 2048];
+        let res = DtlsStream::<_, Lent>::connect_on::<_, _, 4>(
+            &mut machine,
+            retry_transport(),
+            &strategy,
+            None,
+            None,
+            &mut FixedRng(0x42),
+            &[0x77u8; 32],
+            &mut flight_buf,
+            &mut reasm_buf,
+        );
+        // The stream's type names the borrow, so it ends with the result.
+        let timed_out = matches!(res, Err(DtlsClientError::Timeout));
+        drop(res);
+        assert!(timed_out);
+        assert_eq!(machine.opened, 2);
+        assert!(!machine.open);
+    }
+
+    #[cfg(feature = "cipher-aes")]
+    #[test]
+    fn a_retry_holds_one_hash_at_a_time_and_releases_it() {
+        let mut machine = OneHashAtATime::default();
+        assert!(matches!(
+            retry_then_silence(&mut machine),
+            DtlsClientError::Timeout
+        ));
+        // The hash of the first ClientHello, then the transcript.
+        assert_eq!(machine.opened, 2);
+        assert!(!machine.open);
+
+        let calls = machine.calls;
+        assert!(calls > 10, "{calls} calls");
+        for fail_at in 1..=calls {
+            let mut machine = OneHashAtATime {
+                fail_at,
+                ..OneHashAtATime::default()
+            };
+            assert!(
+                matches!(
+                    retry_then_silence(&mut machine),
+                    DtlsClientError::KeySchedule
+                ),
+                "call {fail_at}"
+            );
+            assert!(!machine.open, "call {fail_at} left a hash open");
+        }
+    }
+
     /// A duplicated epoch-3 application record must be delivered once and then
     /// dropped by the anti-replay window (RFC 9147 §4.5.1), even though its AEAD
     /// tag verifies on the replay.
@@ -1255,12 +1929,13 @@ mod tests {
         use zeroize::Zeroizing;
 
         let s_ap = Secret::new(Zeroizing::new([0x5au8; 32]));
-        let mut client = DtlsClient::<Suite> {
-            client_app: EpochKeys::<Suite>::derive::<RustCrypto>(&Secret::new(Zeroizing::new(
-                [0xc1u8; 32],
-            )))
+        let mut client = DtlsClient::<Suite, RustCrypto> {
+            client_app: EpochKeys::<Suite, RustCrypto>::derive(
+                &mut RustCrypto,
+                &Secret::new(Zeroizing::new([0xc1u8; 32])),
+            )
             .unwrap(),
-            server_app: EpochKeys::<Suite>::derive::<RustCrypto>(&s_ap).unwrap(),
+            server_app: EpochKeys::<Suite, RustCrypto>::derive(&mut RustCrypto, &s_ap).unwrap(),
             send_seq: 0,
             recv_hint: 0,
             server_replay: ReplayWindow::new(),
@@ -1276,10 +1951,11 @@ mod tests {
         };
 
         // Seal one epoch-3 record with the server's app keys, then feed it twice.
-        let sealer = EpochKeys::<Suite>::derive::<RustCrypto>(&s_ap).unwrap();
+        let sealer = EpochKeys::<Suite, RustCrypto>::derive(&mut RustCrypto, &s_ap).unwrap();
         let mut rec = [0u8; 128];
         let sealed = sealer
             .seal(
+                &mut RustCrypto,
                 SealHeader {
                     epoch: 3,
                     seq: 0,
@@ -1297,11 +1973,21 @@ mod tests {
         };
 
         let mut buf = [0u8; 64];
-        assert_eq!(client.recv(&mut transport, &mut buf).unwrap(), Some(7));
+        assert_eq!(
+            client
+                .recv(&mut transport, &mut RustCrypto, &mut buf)
+                .unwrap(),
+            Some(7)
+        );
         assert_eq!(&buf[..7], b"payload");
         // Second copy authenticates but is a replay → dropped; the queue then
         // drains to a timeout (`Ok(None)`).
-        assert_eq!(client.recv(&mut transport, &mut buf).unwrap(), None);
+        assert_eq!(
+            client
+                .recv(&mut transport, &mut RustCrypto, &mut buf)
+                .unwrap(),
+            None
+        );
     }
 
     /// A payload whose TLSInnerPlaintext exceeds the peer's advertised
@@ -1315,9 +2001,9 @@ mod tests {
         use zeroize::Zeroizing;
 
         let key = Secret::new(Zeroizing::new([0x3cu8; 32]));
-        let mut client = DtlsClient::<Suite> {
-            client_app: EpochKeys::<Suite>::derive::<RustCrypto>(&key).unwrap(),
-            server_app: EpochKeys::<Suite>::derive::<RustCrypto>(&key).unwrap(),
+        let mut client = DtlsClient::<Suite, RustCrypto> {
+            client_app: EpochKeys::<Suite, RustCrypto>::derive(&mut RustCrypto, &key).unwrap(),
+            server_app: EpochKeys::<Suite, RustCrypto>::derive(&mut RustCrypto, &key).unwrap(),
             send_seq: 0,
             recv_hint: 0,
             server_replay: ReplayWindow::new(),
@@ -1336,10 +2022,14 @@ mod tests {
         };
         let mut out = [0u8; 128];
         // 15 payload + 1 content-type byte == the 16-byte limit: allowed.
-        assert!(client.send(&mut transport, &[0u8; 15], &mut out).is_ok());
+        assert!(
+            client
+                .send(&mut transport, &mut RustCrypto, &[0u8; 15], &mut out)
+                .is_ok()
+        );
         // 16 payload + 1 == 17 > 16: refused before sealing.
         assert_eq!(
-            client.send(&mut transport, &[0u8; 16], &mut out),
+            client.send(&mut transport, &mut RustCrypto, &[0u8; 16], &mut out),
             Err(DtlsClientError::RecordSizeLimit)
         );
     }
@@ -1370,9 +2060,9 @@ mod tests {
         use zeroize::Zeroizing;
 
         let key = Secret::new(Zeroizing::new([0x3cu8; 32]));
-        let mut client = DtlsClient::<Suite> {
-            client_app: EpochKeys::<Suite>::derive::<RustCrypto>(&key).unwrap(),
-            server_app: EpochKeys::<Suite>::derive::<RustCrypto>(&key).unwrap(),
+        let mut client = DtlsClient::<Suite, RustCrypto> {
+            client_app: EpochKeys::<Suite, RustCrypto>::derive(&mut RustCrypto, &key).unwrap(),
+            server_app: EpochKeys::<Suite, RustCrypto>::derive(&mut RustCrypto, &key).unwrap(),
             send_seq: 0,
             recv_hint: 0,
             server_replay: ReplayWindow::new(),
@@ -1388,7 +2078,12 @@ mod tests {
         };
         let mut out = [0u8; 128];
         assert_eq!(
-            client.send(&mut SentThenFailedTransport, b"first", &mut out),
+            client.send(
+                &mut SentThenFailedTransport,
+                &mut RustCrypto,
+                b"first",
+                &mut out
+            ),
             Err(DtlsClientError::Transport(()))
         );
         assert_eq!(client.send_seq, 1);
@@ -1406,12 +2101,13 @@ mod tests {
         use zeroize::Zeroizing;
 
         let s_ap = Secret::new(Zeroizing::new([0x5au8; 32]));
-        let mut client = DtlsClient::<Suite> {
-            client_app: EpochKeys::<Suite>::derive::<RustCrypto>(&Secret::new(Zeroizing::new(
-                [0xc1u8; 32],
-            )))
+        let mut client = DtlsClient::<Suite, RustCrypto> {
+            client_app: EpochKeys::<Suite, RustCrypto>::derive(
+                &mut RustCrypto,
+                &Secret::new(Zeroizing::new([0xc1u8; 32])),
+            )
             .unwrap(),
-            server_app: EpochKeys::<Suite>::derive::<RustCrypto>(&s_ap).unwrap(),
+            server_app: EpochKeys::<Suite, RustCrypto>::derive(&mut RustCrypto, &s_ap).unwrap(),
             send_seq: 0,
             recv_hint: 0,
             server_replay: ReplayWindow::new(),
@@ -1426,11 +2122,12 @@ mod tests {
             peer_record_limit: None,
         };
 
-        let sealer = EpochKeys::<Suite>::derive::<RustCrypto>(&s_ap).unwrap();
+        let sealer = EpochKeys::<Suite, RustCrypto>::derive(&mut RustCrypto, &s_ap).unwrap();
         let seal = |seq: u64, ct: u8, payload: &[u8]| {
             let mut rec = [0u8; 128];
             sealer
                 .seal(
+                    &mut RustCrypto,
                     SealHeader {
                         epoch: 3,
                         seq,
@@ -1457,15 +2154,36 @@ mod tests {
         };
 
         let mut buf = [0u8; 64];
-        assert_eq!(client.recv(&mut transport, &mut buf).unwrap(), Some(5));
+        assert_eq!(
+            client
+                .recv(&mut transport, &mut RustCrypto, &mut buf)
+                .unwrap(),
+            Some(5)
+        );
         assert_eq!(&buf[..5], b"first");
-        assert_eq!(client.recv(&mut transport, &mut buf).unwrap(), Some(6));
+        assert_eq!(
+            client
+                .recv(&mut transport, &mut RustCrypto, &mut buf)
+                .unwrap(),
+            Some(6)
+        );
         assert_eq!(&buf[..6], b"second");
-        assert_eq!(client.recv(&mut transport, &mut buf).unwrap(), Some(5));
+        assert_eq!(
+            client
+                .recv(&mut transport, &mut RustCrypto, &mut buf)
+                .unwrap(),
+            Some(5)
+        );
         assert_eq!(&buf[..5], b"third");
-        assert_eq!(client.recv(&mut transport, &mut buf).unwrap(), None);
+        assert_eq!(
+            client
+                .recv(&mut transport, &mut RustCrypto, &mut buf)
+                .unwrap(),
+            None
+        );
     }
 
+    #[cfg(feature = "cipher-aes")]
     #[test]
     fn epoch2_ack_covers_real_seqs_dedups_and_exceeds_eight() {
         use crate::aead::Aes128GcmSha256 as Suite;
@@ -1475,7 +2193,7 @@ mod tests {
         use zeroize::Zeroizing;
 
         let s_hs = Secret::new(Zeroizing::new([0x7bu8; 32]));
-        let server_keys = EpochKeys::<Suite>::derive::<RustCrypto>(&s_hs).unwrap();
+        let server_keys = EpochKeys::<Suite, RustCrypto>::derive(&mut RustCrypto, &s_hs).unwrap();
 
         // Ten epoch-2 records (seq 0..=9, past the old ACK cap of 8) coalesced into
         // one datagram, then a retransmit of seq 3 appended.
@@ -1484,6 +2202,7 @@ mod tests {
             let mut rec = [0u8; 64];
             let sealed = server_keys
                 .seal(
+                    &mut RustCrypto,
                     SealHeader {
                         epoch: 2,
                         seq,
@@ -1502,7 +2221,8 @@ mod tests {
         let mut reasm_buf = [0u8; 512];
         let mut next_seq = 0u64;
         let mut acked = 0u128;
-        feed_epoch2_records::<Suite, ()>(
+        feed_epoch2_records::<Suite, RustCrypto, ()>(
+            &mut RustCrypto,
             &server_keys,
             0,
             &mut datagram,
@@ -1603,7 +2323,9 @@ mod tests {
     #[ignore = "needs a live DTLS 1.3 server (set KRABITLS_DTLS_PORT)"]
     fn live_handshake_survives_first_flight_loss() {
         use crate::aead::Aes128GcmSha256 as Suite;
-        use crate::backends::{DerCert, PinOrSelfSigned, PinnedPubkeyOwned, RustCrypto};
+        use crate::backends::PinnedPubkeyOwned;
+        #[cfg(feature = "cipher-aes")]
+        use crate::backends::{DerCert, PinOrSelfSigned, RustCrypto};
         use crate::traits::verify_strategy::SafeStrategy;
 
         let port: u16 = std::env::var("KRABITLS_DTLS_PORT")
@@ -1628,9 +2350,8 @@ mod tests {
 
         let mut flight_buf = [0u8; 4096];
         let mut reasm_buf = [0u8; 4096];
-        let mut client = DtlsClient::<Suite>::connect::<
+        let mut client = DtlsClient::<Suite, _>::connect::<
             _,
-            RustCrypto,
             _,
             RustCrypto,
             _,
@@ -1639,6 +2360,7 @@ mod tests {
             4,
         >(
             &mut transport,
+            &mut RustCrypto,
             &strategy,
             None,
             None,
@@ -1651,7 +2373,12 @@ mod tests {
 
         let mut out = [0u8; 128];
         client
-            .send(&mut transport, b"hello from krabitls", &mut out)
+            .send(
+                &mut transport,
+                &mut RustCrypto,
+                b"hello from krabitls",
+                &mut out,
+            )
             .expect("app data sends");
     }
 
@@ -1704,9 +2431,8 @@ mod tests {
 
         let mut flight_buf = [0u8; 4096];
         let mut reasm_buf = [0u8; 4096];
-        DtlsClient::<Suite>::connect::<
+        DtlsClient::<Suite, _>::connect::<
             _,
-            RustCrypto,
             _,
             RustCrypto,
             _,
@@ -1715,6 +2441,7 @@ mod tests {
             4,
         >(
             &mut transport,
+            &mut RustCrypto,
             &strategy,
             None,
             None,
@@ -1763,12 +2490,13 @@ mod tests {
         let s_ap = Secret::new(Zeroizing::new([0x5au8; 32]));
         let mut fin_flight = [0u8; 128];
         fin_flight[..3].copy_from_slice(b"FIN");
-        let mut client = DtlsClient::<Suite> {
-            client_app: EpochKeys::<Suite>::derive::<RustCrypto>(&Secret::new(Zeroizing::new(
-                [0xc1u8; 32],
-            )))
+        let mut client = DtlsClient::<Suite, RustCrypto> {
+            client_app: EpochKeys::<Suite, RustCrypto>::derive(
+                &mut RustCrypto,
+                &Secret::new(Zeroizing::new([0xc1u8; 32])),
+            )
             .unwrap(),
-            server_app: EpochKeys::<Suite>::derive::<RustCrypto>(&s_ap).unwrap(),
+            server_app: EpochKeys::<Suite, RustCrypto>::derive(&mut RustCrypto, &s_ap).unwrap(),
             send_seq: 0,
             recv_hint: 0,
             server_replay: ReplayWindow::new(),
@@ -1784,10 +2512,11 @@ mod tests {
         };
 
         // Seal a real epoch-3 application record to deliver after the retransmit.
-        let sealer = EpochKeys::<Suite>::derive::<RustCrypto>(&s_ap).unwrap();
+        let sealer = EpochKeys::<Suite, RustCrypto>::derive(&mut RustCrypto, &s_ap).unwrap();
         let mut rec = [0u8; 128];
         let app = sealer
             .seal(
+                &mut RustCrypto,
                 SealHeader {
                     epoch: 3,
                     seq: 0,
@@ -1807,7 +2536,12 @@ mod tests {
         };
 
         let mut buf = [0u8; 64];
-        assert_eq!(client.recv(&mut transport, &mut buf).unwrap(), Some(4));
+        assert_eq!(
+            client
+                .recv(&mut transport, &mut RustCrypto, &mut buf)
+                .unwrap(),
+            Some(4)
+        );
         assert_eq!(&buf[..4], b"data");
         // The Finished was resent exactly once, in response to the epoch-2 record.
         assert_eq!(transport.sent, vec![b"FIN".to_vec()]);

@@ -17,6 +17,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use getrandom::SysRng;
+use krabitls::backends::RustCrypto;
 #[cfg(feature = "ecdsa")]
 use krabitls::client::EcdsaClientAuth;
 #[cfg(feature = "rsa")]
@@ -472,7 +473,7 @@ fn drive<A>(
     probe: Probe,
 ) -> Result<()>
 where
-    A: ClientAuthSign<SysRng>,
+    A: ClientAuthSign<SysRng, RustCrypto>,
 {
     let mut scratch = DefaultScratch::new();
     let mut rng = SysRng;

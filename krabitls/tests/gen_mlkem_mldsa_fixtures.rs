@@ -41,7 +41,7 @@
     feature = "mlkem",
     feature = "mldsa",
     not(feature = "chacha20"),
-    not(feature = "rsa")
+    not(feature = "rsa-certs")
 ))]
 
 use std::io::{Read as _, Write as _};

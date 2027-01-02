@@ -1,8 +1,9 @@
 //! TLS 1.3 record-layer encrypt / decrypt.
 
 use crate::newtype::{AeadIv, ZeroBuf};
-use ::aead::array::Array;
-use ::aead::{AeadCore, AeadInOut, KeyInit};
+use crate::traits::{AeadError, Machine};
+#[cfg(any(feature = "cipher-aes", feature = "chacha20"))]
+use krabi_crypto_hal::AeadParams;
 use subtle::{ConditionallySelectable, ConstantTimeEq};
 use zeroize::Zeroize;
 
@@ -26,7 +27,7 @@ fn decrypt_record_inplace_with<F>(
     aead_decrypt: F,
 ) -> Result<usize, DecryptError>
 where
-    F: FnOnce(&ZeroBuf<12>, &[u8], &mut [u8], &[u8; 16]) -> Result<(), crate::traits::AeadError>,
+    F: FnOnce(&[u8; 12], &[u8], &mut [u8], &[u8; 16]) -> Result<(), AeadError>,
 {
     if record.len() < 5 {
         return Err(DecryptError::Truncated);
@@ -124,7 +125,7 @@ fn encrypt_record_with<'a, F>(
     aead_encrypt: F,
 ) -> Result<&'a [u8], EncryptError>
 where
-    F: FnOnce(&ZeroBuf<12>, &[u8], &mut [u8]) -> Result<[u8; 16], crate::traits::AeadError>,
+    F: FnOnce(&[u8; 12], &[u8], &mut [u8]) -> Result<[u8; 16], AeadError>,
 {
     // RFC 8446 §5.1: TLSPlaintext.length cap (separate from the §5.2 cap below).
     if content.len() > TLS_PLAINTEXT_MAX {
@@ -168,8 +169,14 @@ where
     out_buf[5 + content.len()] = content_type;
 
     let nonce = aead_nonce(iv, seq);
-    let tag = aead_encrypt(&nonce, &aad, &mut out_buf[5..5 + inner_len])
-        .map_err(|_| EncryptError::AeadFailed)?;
+    let tag = match aead_encrypt(&nonce, &aad, &mut out_buf[5..5 + inner_len]) {
+        Ok(tag) => tag,
+        Err(_) => {
+            // A machine that fails may leave the plaintext where it was.
+            out_buf[5..5 + inner_len].zeroize();
+            return Err(EncryptError::AeadFailed);
+        }
+    };
     out_buf[5 + inner_len..5 + inner_len + AEAD_TAG_LEN].copy_from_slice(&tag);
 
     Ok(&out_buf[..total_len])
@@ -182,122 +189,172 @@ mod sealed {
 }
 
 /// TLS 1.3 cipher suite marker. Sealed.
+///
+/// The record AEAD runs on the connection's [`Machine`], which holds each
+/// traffic key from the moment it is derived until it is destroyed.
 pub trait CipherSuite: sealed::Sealed + Sized {
     type KeyBytes: zeroize::Zeroize;
-    type Cipher: AeadInOut
-        + KeyInit
-        + AeadCore<NonceSize = ::aead::consts::U12, TagSize = ::aead::consts::U16>;
-    fn make_cipher(key: &zeroize::Zeroizing<Self::KeyBytes>) -> Self::Cipher;
-    fn derive_keys<H: crate::traits::HkdfSha256>(
+
+    /// Machine `H`'s key for this suite's AEAD.
+    type Key<H: Machine>;
+
+    /// Hand the traffic key to the machine.
+    fn import<H: Machine>(
+        machine: &mut H,
+        raw: &Self::KeyBytes,
+    ) -> Result<Self::Key<H>, krabi_crypto_hal::ErrorKind>;
+
+    /// Encrypt `buf` in place and return the tag.
+    fn seal<H: Machine>(
+        machine: &mut H,
+        key: &Self::Key<H>,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut [u8],
+    ) -> Result<[u8; 16], AeadError>;
+
+    /// Check `tag` and decrypt `buf` in place.
+    fn open<H: Machine>(
+        machine: &mut H,
+        key: &Self::Key<H>,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<(), AeadError>;
+
+    /// Give the key up. A failure to release it is not reported: nothing
+    /// the caller does next depends on it.
+    fn destroy<H: Machine>(machine: &mut H, key: Self::Key<H>);
+
+    fn derive_keys<H: Machine>(
+        machine: &mut H,
         traffic_secret: &crate::newtype::Secret,
-    ) -> Result<RecordKeys<Self>, crate::hkdf::HkdfLabelError>;
+    ) -> Result<RecordKeys<Self, H>, crate::hkdf::HkdfLabelError>;
+}
+
+macro_rules! suite {
+    ($(#[$doc:meta])* $name:ident, $alg:ident, $key_len:literal) => {
+        $(#[$doc])*
+        pub struct $name;
+        impl sealed::Sealed for $name {}
+        impl CipherSuite for $name {
+            type KeyBytes = [u8; $key_len];
+            type Key<H: Machine> = krabi_crypto_hal::Key<
+                krabi_crypto_hal::alg::$alg,
+                <H as AeadParams<krabi_crypto_hal::alg::$alg>>::Key,
+            >;
+            fn import<H: Machine>(
+                machine: &mut H,
+                raw: &Self::KeyBytes,
+            ) -> Result<Self::Key<H>, krabi_crypto_hal::ErrorKind> {
+                machine
+                    .import_key(raw)
+                    .map_err(|e| krabi_crypto_hal::Error::kind(&e))
+            }
+            fn seal<H: Machine>(
+                machine: &mut H,
+                key: &Self::Key<H>,
+                nonce: &[u8; 12],
+                aad: &[u8],
+                buf: &mut [u8],
+            ) -> Result<[u8; 16], AeadError> {
+                let mut tag = [0u8; 16];
+                machine
+                    .seal(key, nonce, aad, buf, &mut tag)
+                    .map(|()| tag)
+                    .map_err(|_| AeadError)
+            }
+            fn open<H: Machine>(
+                machine: &mut H,
+                key: &Self::Key<H>,
+                nonce: &[u8; 12],
+                aad: &[u8],
+                buf: &mut [u8],
+                tag: &[u8; 16],
+            ) -> Result<(), AeadError> {
+                machine
+                    .open(key, nonce, aad, buf, tag)
+                    .map_err(|_| AeadError)
+            }
+            fn destroy<H: Machine>(machine: &mut H, key: Self::Key<H>) {
+                let _ = machine.destroy_key(key);
+            }
+            fn derive_keys<H: Machine>(
+                machine: &mut H,
+                traffic_secret: &crate::newtype::Secret,
+            ) -> Result<RecordKeys<Self, H>, crate::hkdf::HkdfLabelError> {
+                let (key, iv) = crate::hkdf::traffic_keys::<_, $key_len>(machine, traffic_secret)?;
+                RecordKeys::import(machine, &*key, iv)
+            }
+        }
+    };
 }
 
 #[cfg(feature = "cipher-aes")]
-mod aes {
-    use super::*;
-    use core::marker::PhantomData;
-
-    /// `TLS_AES_128_GCM_SHA256` (`0x1301`). The cipher `C` defaults to the
-    /// bundled `aes_gcm` software AEAD; a `ClientConfig` swaps in a hardware
-    /// AES-128-GCM by naming a different `C` (see
-    /// [`AeadBackend`](crate::traits::AeadBackend)).
-    pub struct Aes128GcmSha256<C = aes_gcm::Aes128Gcm>(PhantomData<C>);
-    impl<C> sealed::Sealed for Aes128GcmSha256<C> {}
-    impl<C> CipherSuite for Aes128GcmSha256<C>
-    where
-        C: AeadInOut
-            + KeyInit
-            + ::aead::KeySizeUser<KeySize = ::aead::consts::U16>
-            + AeadCore<NonceSize = ::aead::consts::U12, TagSize = ::aead::consts::U16>,
-    {
-        type KeyBytes = [u8; 16];
-        type Cipher = C;
-        fn make_cipher(key: &zeroize::Zeroizing<[u8; 16]>) -> Self::Cipher {
-            C::new(&Array::from(**key))
-        }
-        fn derive_keys<H: crate::traits::HkdfSha256>(
-            traffic_secret: &crate::newtype::Secret,
-        ) -> Result<RecordKeys<Self>, crate::hkdf::HkdfLabelError> {
-            let (key_bytes, iv) = crate::hkdf::traffic_keys::<H, 16>(traffic_secret)?;
-            Ok(RecordKeys { key: key_bytes, iv })
-        }
-    }
-}
-#[cfg(feature = "cipher-aes")]
-pub use aes::Aes128GcmSha256;
+suite!(
+    /// `TLS_AES_128_GCM_SHA256` (`0x1301`).
+    Aes128GcmSha256,
+    Aes128Gcm,
+    16
+);
 
 #[cfg(feature = "chacha20")]
-mod chacha {
-    use super::*;
-    use core::marker::PhantomData;
+suite!(
+    /// `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`).
+    ChaCha20Poly1305Sha256,
+    ChaCha20Poly1305,
+    32
+);
 
-    /// `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`). The cipher `C` defaults to the
-    /// bundled `chacha20poly1305` software AEAD; a `ClientConfig` swaps in a
-    /// hardware implementation by naming a different `C` (see
-    /// [`AeadBackend`](crate::traits::AeadBackend)).
-    pub struct ChaCha20Poly1305Sha256<C = chacha20poly1305::ChaCha20Poly1305>(PhantomData<C>);
-    impl<C> sealed::Sealed for ChaCha20Poly1305Sha256<C> {}
-    impl<C> CipherSuite for ChaCha20Poly1305Sha256<C>
-    where
-        C: AeadInOut
-            + KeyInit
-            + ::aead::KeySizeUser<KeySize = ::aead::consts::U32>
-            + AeadCore<NonceSize = ::aead::consts::U12, TagSize = ::aead::consts::U16>,
-    {
-        type KeyBytes = [u8; 32];
-        type Cipher = C;
-        fn make_cipher(key: &zeroize::Zeroizing<[u8; 32]>) -> Self::Cipher {
-            C::new(&Array::from(**key))
-        }
-        fn derive_keys<H: crate::traits::HkdfSha256>(
-            traffic_secret: &crate::newtype::Secret,
-        ) -> Result<RecordKeys<Self>, crate::hkdf::HkdfLabelError> {
-            let (key_bytes, iv) = crate::hkdf::traffic_keys::<H, 32>(traffic_secret)?;
-            Ok(RecordKeys { key: key_bytes, iv })
-        }
-    }
-}
-#[cfg(feature = "chacha20")]
-pub use chacha::ChaCha20Poly1305Sha256;
-
-pub struct RecordKeys<S: CipherSuite> {
-    // Store the 16/32-byte traffic key, not the fully-expanded cipher (~848 B
-    // for AES-GCM), and re-run the key schedule per record. The typestate
-    // carries several `RecordKeys` by value across handshake transitions, so
-    // caching the expanded cipher would multiply peak stack by ~848 B per live
-    // key; the per-record re-expansion is a fixed sub-microsecond adder,
-    // negligible next to the record's own AEAD pass.
-    pub(crate) key: zeroize::Zeroizing<S::KeyBytes>,
+/// One direction's record protection: the machine's key and the IV.
+///
+/// The key belongs to machine `H`, which may hold it in a slot, so a
+/// `RecordKeys` is handed back with [`destroy`](Self::destroy) and never
+/// just dropped.
+pub struct RecordKeys<S: CipherSuite, H: Machine = crate::backends::RustCrypto> {
+    pub(crate) key: S::Key<H>,
     pub iv: AeadIv,
 }
 
-impl<S: CipherSuite> RecordKeys<S> {
-    pub fn derive<H: crate::traits::HkdfSha256>(
+impl<S: CipherSuite, H: Machine> RecordKeys<S, H> {
+    pub fn derive(
+        machine: &mut H,
         traffic_secret: &crate::newtype::Secret,
     ) -> Result<Self, crate::hkdf::HkdfLabelError> {
-        S::derive_keys::<H>(traffic_secret)
+        S::derive_keys(machine, traffic_secret)
     }
 
-    /// Run `f` against a per-call AEAD schedule built from the stored key.
-    #[inline]
-    fn with_cipher<R>(&self, f: impl FnOnce(&S::Cipher) -> R) -> R {
-        f(&S::make_cipher(&self.key))
+    /// Hand `raw` to the machine and pair its key with `iv`.
+    pub(crate) fn import(
+        machine: &mut H,
+        raw: &S::KeyBytes,
+        iv: AeadIv,
+    ) -> Result<Self, crate::hkdf::HkdfLabelError> {
+        let key = S::import(machine, raw).map_err(|_| crate::hkdf::HkdfLabelError::KeyRefused)?;
+        Ok(Self { key, iv })
+    }
+
+    /// Give the key back to the machine.
+    pub fn destroy(self, machine: &mut H) {
+        S::destroy(machine, self.key);
     }
 
     pub fn decrypt_record_inplace(
         &self,
+        machine: &mut H,
         record: &mut [u8],
         seq: u64,
     ) -> Result<usize, DecryptError> {
         decrypt_record_inplace_with(record, &self.iv, seq, |nonce, aad, pt, tag| {
-            self.with_cipher(|c| run_decrypt::<S>(c, nonce, aad, pt, tag))
+            S::open(machine, &self.key, nonce, aad, pt, tag)
         })
     }
 
     /// Encrypt one inner plaintext into an `application_data` record.
     pub fn encrypt_record<'a>(
         &self,
+        machine: &mut H,
         content: &[u8],
         content_type: u8,
         seq: u64,
@@ -309,7 +366,7 @@ impl<S: CipherSuite> RecordKeys<S> {
             &self.iv,
             seq,
             out_buf,
-            |nonce, aad, buf| self.with_cipher(|c| run_encrypt::<S>(c, nonce, aad, buf)),
+            |nonce, aad, buf| S::seal(machine, &self.key, nonce, aad, buf),
         )
     }
 
@@ -321,11 +378,12 @@ impl<S: CipherSuite> RecordKeys<S> {
     #[cfg(feature = "dtls")]
     pub(crate) fn seal_in_place(
         &self,
+        machine: &mut H,
         aad: &[u8],
         seq: u64,
         buf: &mut [u8],
-    ) -> Result<[u8; 16], crate::traits::AeadError> {
-        self.with_cipher(|c| run_encrypt::<S>(c, &aead_nonce(&self.iv, seq), aad, buf))
+    ) -> Result<[u8; 16], AeadError> {
+        S::seal(machine, &self.key, &aead_nonce(&self.iv, seq), aad, buf)
     }
 
     /// AEAD-open `buf` in place under an explicit `aad`. DTLS counterpart of
@@ -333,40 +391,21 @@ impl<S: CipherSuite> RecordKeys<S> {
     #[cfg(feature = "dtls")]
     pub(crate) fn open_in_place(
         &self,
+        machine: &mut H,
         aad: &[u8],
         seq: u64,
         buf: &mut [u8],
         tag: &[u8; 16],
-    ) -> Result<(), crate::traits::AeadError> {
-        self.with_cipher(|c| run_decrypt::<S>(c, &aead_nonce(&self.iv, seq), aad, buf, tag))
+    ) -> Result<(), AeadError> {
+        S::open(
+            machine,
+            &self.key,
+            &aead_nonce(&self.iv, seq),
+            aad,
+            buf,
+            tag,
+        )
     }
-}
-
-fn run_decrypt<S: CipherSuite>(
-    cipher: &S::Cipher,
-    nonce: &ZeroBuf<12>,
-    aad: &[u8],
-    buffer: &mut [u8],
-    tag: &[u8; 16],
-) -> Result<(), crate::traits::AeadError> {
-    let nonce_arr = Array::from(**nonce);
-    let tag_arr = Array::from(*tag);
-    cipher
-        .decrypt_inout_detached(&nonce_arr, aad, buffer.into(), &tag_arr)
-        .map_err(|_| crate::traits::AeadError)
-}
-
-fn run_encrypt<S: CipherSuite>(
-    cipher: &S::Cipher,
-    nonce: &ZeroBuf<12>,
-    aad: &[u8],
-    buffer: &mut [u8],
-) -> Result<[u8; 16], crate::traits::AeadError> {
-    let nonce_arr = Array::from(**nonce);
-    let tag = cipher
-        .encrypt_inout_detached(&nonce_arr, aad, buffer.into())
-        .map_err(|_| crate::traits::AeadError)?;
-    Ok(tag.into())
 }
 
 /// TLS 1.3 `TLSPlaintext.length` cap (RFC 8446 §5.1 / §5.4): the
@@ -389,8 +428,8 @@ pub enum EncryptError {
     /// split across multiple records.
     #[error("plaintext exceeds the TLS 1.3 record-size cap")]
     RecordTooLarge,
-    /// AEAD backend rejected; statically unreachable for TLS-bounded sizes.
-    #[error("AEAD backend rejected the encrypt call")]
+    /// The machine could not seal the record.
+    #[error("the machine could not seal the record")]
     AeadFailed,
 }
 
@@ -426,7 +465,9 @@ pub enum DecryptError {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::backends::RustCrypto;
     use crate::newtype::{AeadIv, ZeroBuf};
+    use crate::test_machine::OneHashAtATime;
 
     /// Compile-time default cipher. Tests and other call sites that need
     /// "some concrete cipher" (and are not exercising AES- or ChaCha-specific
@@ -439,67 +480,47 @@ pub(crate) mod tests {
 
     mod no_cipher {
         use super::*;
-        use ::aead::consts::{U12, U16};
-        use ::aead::inout::InOutBuf;
-        use ::aead::{Error as AeadError, Key, KeySizeUser, Nonce, Tag, TagPosition};
 
-        /// No-op AEAD: implements the AEAD trait surface required by
-        /// [`CipherSuite::Cipher`] but does no actual cryptography.
-        pub struct NoopAead;
-
-        impl KeySizeUser for NoopAead {
-            type KeySize = U16;
-        }
-
-        impl KeyInit for NoopAead {
-            fn new(_: &Key<Self>) -> Self {
-                NoopAead
-            }
-        }
-
-        impl AeadCore for NoopAead {
-            type NonceSize = U12;
-            type TagSize = U16;
-            const TAG_POSITION: TagPosition = TagPosition::Postfix;
-        }
-
-        impl AeadInOut for NoopAead {
-            fn encrypt_inout_detached(
-                &self,
-                _: &Nonce<Self>,
-                _: &[u8],
-                _: InOutBuf<'_, '_, u8>,
-            ) -> Result<Tag<Self>, AeadError> {
-                Ok(Array::default())
-            }
-
-            fn decrypt_inout_detached(
-                &self,
-                _: &Nonce<Self>,
-                _: &[u8],
-                _: InOutBuf<'_, '_, u8>,
-                _: &Tag<Self>,
-            ) -> Result<(), AeadError> {
-                Ok(())
-            }
-        }
-
-        /// Test-only no-op cipher satisfying [`CipherSuite`].
+        /// Test-only suite whose AEAD does nothing.
         pub struct NoCipher;
 
         impl sealed::Sealed for NoCipher {}
 
         impl CipherSuite for NoCipher {
             type KeyBytes = [u8; 16];
-            type Cipher = NoopAead;
-            fn make_cipher(_: &zeroize::Zeroizing<[u8; 16]>) -> Self::Cipher {
-                NoopAead
+            type Key<H: Machine> = ();
+            fn import<H: Machine>(
+                _: &mut H,
+                _: &[u8; 16],
+            ) -> Result<(), krabi_crypto_hal::ErrorKind> {
+                Ok(())
             }
-            fn derive_keys<H: crate::traits::HkdfSha256>(
+            fn destroy<H: Machine>(_: &mut H, _: ()) {}
+            fn seal<H: Machine>(
+                _: &mut H,
+                _: &(),
+                _: &[u8; 12],
+                _: &[u8],
+                _: &mut [u8],
+            ) -> Result<[u8; 16], AeadError> {
+                Ok([0; 16])
+            }
+            fn open<H: Machine>(
+                _: &mut H,
+                _: &(),
+                _: &[u8; 12],
+                _: &[u8],
+                _: &mut [u8],
+                _: &[u8; 16],
+            ) -> Result<(), AeadError> {
+                Ok(())
+            }
+            fn derive_keys<H: Machine>(
+                machine: &mut H,
                 traffic_secret: &crate::newtype::Secret,
-            ) -> Result<RecordKeys<Self>, crate::hkdf::HkdfLabelError> {
-                let (key, iv) = crate::hkdf::traffic_keys::<H, 16>(traffic_secret)?;
-                Ok(RecordKeys { key, iv })
+            ) -> Result<RecordKeys<Self, H>, crate::hkdf::HkdfLabelError> {
+                let (_, iv) = crate::hkdf::traffic_keys::<_, 16>(machine, traffic_secret)?;
+                Ok(RecordKeys { key: (), iv })
             }
         }
     }
@@ -514,12 +535,7 @@ pub(crate) mod tests {
         aead_decrypt: F,
     ) -> Result<&'a [u8], DecryptError>
     where
-        F: FnOnce(
-            &ZeroBuf<12>,
-            &[u8],
-            &mut [u8],
-            &[u8; 16],
-        ) -> Result<(), crate::traits::AeadError>,
+        F: FnOnce(&[u8; 12], &[u8], &mut [u8], &[u8; 16]) -> Result<(), AeadError>,
     {
         if record.len() < 5 {
             return Err(DecryptError::Truncated);
@@ -575,7 +591,7 @@ pub(crate) mod tests {
         }
     }
 
-    impl<S: CipherSuite> RecordKeys<S> {
+    impl<S: CipherSuite> RecordKeys<S, RustCrypto> {
         /// Decrypt one `application_data` record under this suite's AEAD.
         pub(crate) fn decrypt_record<'a>(
             &self,
@@ -588,9 +604,7 @@ pub(crate) mod tests {
                 &self.iv,
                 seq,
                 plaintext_buf,
-                |nonce, aad, pt, tag| {
-                    self.with_cipher(|c| run_decrypt::<S>(c, nonce, aad, pt, tag))
-                },
+                |nonce, aad, pt, tag| S::open(&mut RustCrypto, &self.key, nonce, aad, pt, tag),
             )
         }
     }
@@ -606,9 +620,9 @@ pub(crate) mod tests {
         seq: u64,
         plaintext_buf: &'a mut [u8],
     ) -> Result<&'a [u8], DecryptError> {
-        let cipher = S::make_cipher(key);
+        let key = S::import(&mut RustCrypto, key).unwrap();
         decrypt_record_with(record, iv, seq, plaintext_buf, |nonce, aad, pt, tag| {
-            run_decrypt::<S>(&cipher, nonce, aad, pt, tag)
+            S::open(&mut RustCrypto, &key, nonce, aad, pt, tag)
         })
     }
 
@@ -620,14 +634,14 @@ pub(crate) mod tests {
         seq: u64,
         out_buf: &'a mut [u8],
     ) -> Result<&'a [u8], EncryptError> {
-        let cipher = S::make_cipher(key);
+        let key = S::import(&mut RustCrypto, key).unwrap();
         encrypt_record_with(
             content,
             content_type,
             iv,
             seq,
             out_buf,
-            |nonce, aad, buf| run_encrypt::<S>(&cipher, nonce, aad, buf),
+            |nonce, aad, buf| S::seal(&mut RustCrypto, &key, nonce, aad, buf),
         )
     }
 
@@ -682,6 +696,130 @@ pub(crate) mod tests {
         assert_eq!(ct, 0x17);
     }
 
+    fn secret() -> crate::newtype::Secret {
+        crate::newtype::Secret::new(zeroize::Zeroizing::new([0xa5u8; 32]))
+    }
+
+    /// One record of `b"plaintext"` under the keys of `secret`, in software.
+    fn software_record<S: CipherSuite>(out: &mut [u8; 64]) -> usize {
+        let keys = RecordKeys::<S, RustCrypto>::derive(&mut RustCrypto, &secret()).unwrap();
+        keys.encrypt_record(
+            &mut RustCrypto,
+            b"plaintext",
+            crate::consts::CT_APPLICATION_DATA,
+            3,
+            out,
+        )
+        .unwrap()
+        .len()
+    }
+
+    fn the_machine_holds_the_key_from_derive_to_destroy<S: CipherSuite>() {
+        let mut machine = OneHashAtATime::default();
+        let keys = RecordKeys::<S, _>::derive(&mut machine, &secret()).unwrap();
+        assert_eq!((machine.keys_imported, machine.keys_destroyed), (1, 0));
+
+        let mut record = [0u8; 64];
+        let len = keys
+            .encrypt_record(
+                &mut machine,
+                b"plaintext",
+                crate::consts::CT_APPLICATION_DATA,
+                3,
+                &mut record,
+            )
+            .unwrap()
+            .len();
+        let mut software = [0u8; 64];
+        assert_eq!(len, software_record::<S>(&mut software));
+        assert_eq!(record[..len], software[..len]);
+
+        keys.decrypt_record_inplace(&mut machine, &mut record[..len], 3)
+            .unwrap();
+        let mut forged = software;
+        forged[len - 1] ^= 1;
+        assert_eq!(
+            keys.decrypt_record_inplace(&mut machine, &mut forged[..len], 3),
+            Err(DecryptError::AeadFailed)
+        );
+        // Three records, and the one key throughout.
+        assert_eq!(machine.records, 3);
+        assert_eq!((machine.keys_imported, machine.keys_destroyed), (1, 0));
+
+        keys.destroy(&mut machine);
+        assert_eq!((machine.keys_imported, machine.keys_destroyed), (1, 1));
+    }
+
+    fn a_machine_that_refuses_the_key_fails_the_derivation<S: CipherSuite>() {
+        let mut machine = OneHashAtATime {
+            refuse_keys: true,
+            ..OneHashAtATime::default()
+        };
+        assert!(matches!(
+            RecordKeys::<S, _>::derive(&mut machine, &secret()),
+            Err(crate::hkdf::HkdfLabelError::KeyRefused)
+        ));
+    }
+
+    fn a_failed_seal_leaves_no_plaintext<S: CipherSuite>() {
+        let mut machine = OneHashAtATime {
+            fail_record_at: 1,
+            ..OneHashAtATime::default()
+        };
+        let keys = RecordKeys::<S, _>::derive(&mut machine, &secret()).unwrap();
+        let mut out = [0xeeu8; 64];
+        assert_eq!(
+            keys.encrypt_record(
+                &mut machine,
+                b"plaintext",
+                crate::consts::CT_APPLICATION_DATA,
+                3,
+                &mut out
+            ),
+            Err(EncryptError::AeadFailed)
+        );
+        // The content and its type octet.
+        assert_eq!(out[5..5 + 10], [0u8; 10]);
+        keys.destroy(&mut machine);
+    }
+
+    /// The test machine leaves the buffer as it was when it fails an open,
+    /// so the zeros are the caller's.
+    fn a_failed_open_leaves_nothing_of_the_record<S: CipherSuite>() {
+        let mut record = [0u8; 64];
+        let len = software_record::<S>(&mut record);
+        let mut machine = OneHashAtATime {
+            fail_record_at: 1,
+            ..OneHashAtATime::default()
+        };
+        let keys = RecordKeys::<S, _>::derive(&mut machine, &secret()).unwrap();
+        assert_eq!(
+            keys.decrypt_record_inplace(&mut machine, &mut record[..len], 3),
+            Err(DecryptError::AeadFailed)
+        );
+        assert_eq!(record[5..len - 16], [0u8; 10]);
+        keys.destroy(&mut machine);
+    }
+
+    macro_rules! on_each_suite {
+        ($($test:ident),*) => {
+            #[cfg(feature = "cipher-aes")]
+            mod aes_128_gcm {
+                $(#[test] fn $test() { super::$test::<super::Aes128GcmSha256>(); })*
+            }
+            #[cfg(feature = "chacha20")]
+            mod chacha20_poly1305 {
+                $(#[test] fn $test() { super::$test::<super::ChaCha20Poly1305Sha256>(); })*
+            }
+        };
+    }
+    on_each_suite!(
+        the_machine_holds_the_key_from_derive_to_destroy,
+        a_machine_that_refuses_the_key_fails_the_derivation,
+        a_failed_seal_leaves_no_plaintext,
+        a_failed_open_leaves_nothing_of_the_record
+    );
+
     #[test]
     fn decrypt_record_inplace_matches_copying() {
         const N: usize = core::mem::size_of::<<DefaultCipher as CipherSuite>::KeyBytes>();
@@ -689,14 +827,12 @@ pub(crate) mod tests {
         let iv = AeadIv::new(ZeroBuf::new([0x42; 12]));
         let content = b"hello world, this is plaintext";
         let seq = 7;
-        let keys = RecordKeys::<DefaultCipher> {
-            key: key.clone(),
-            iv: iv.clone(),
-        };
+        let keys = RecordKeys::<DefaultCipher>::import(&mut RustCrypto, &key, iv).unwrap();
 
         let mut record_buf = [0u8; 128];
         let record = keys
             .encrypt_record(
+                &mut RustCrypto,
                 content,
                 crate::consts::CT_APPLICATION_DATA,
                 seq,
@@ -714,7 +850,7 @@ pub(crate) mod tests {
         let mut inplace = [0u8; 128];
         inplace[..record_len].copy_from_slice(&record_buf[..record_len]);
         let pt_len = keys
-            .decrypt_record_inplace(&mut inplace[..record_len], seq)
+            .decrypt_record_inplace(&mut RustCrypto, &mut inplace[..record_len], seq)
             .expect("in-place decrypt");
 
         assert_eq!(&inplace[5..5 + pt_len], &copy_bytes[..]);
@@ -727,14 +863,12 @@ pub(crate) mod tests {
         let iv = AeadIv::new(ZeroBuf::new([0x99; 12]));
         let content = b"chacha plaintext sample bytes";
         let seq = 11;
-        let keys = RecordKeys::<ChaCha20Poly1305Sha256> {
-            key: key.clone(),
-            iv: iv.clone(),
-        };
+        let keys = RecordKeys::<ChaCha20Poly1305Sha256>::import(&mut RustCrypto, &key, iv).unwrap();
 
         let mut record_buf = [0u8; 128];
         let record = keys
             .encrypt_record(
+                &mut RustCrypto,
                 content,
                 crate::consts::CT_APPLICATION_DATA,
                 seq,
@@ -752,7 +886,7 @@ pub(crate) mod tests {
         let mut inplace = [0u8; 128];
         inplace[..record_len].copy_from_slice(&record_buf[..record_len]);
         let pt_len = keys
-            .decrypt_record_inplace(&mut inplace[..record_len], seq)
+            .decrypt_record_inplace(&mut RustCrypto, &mut inplace[..record_len], seq)
             .expect("in-place decrypt");
 
         assert_eq!(&inplace[5..5 + pt_len], &copy_bytes[..]);

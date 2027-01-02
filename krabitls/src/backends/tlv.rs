@@ -93,7 +93,7 @@ mod cert_parser_tags {
     pub const TAG_INTEGER: u8 = 0x02;
     pub const TAG_BIT_STRING: u8 = 0x03;
     pub const TAG_OCTET_STRING: u8 = 0x04;
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "rsa-certs")]
     pub const TAG_NULL: u8 = 0x05;
     pub const TAG_OID: u8 = 0x06;
     pub const TAG_SEQUENCE: u8 = 0x30;

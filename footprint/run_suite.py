@@ -177,6 +177,20 @@ def measure(target_dir, target_triple, example, no_default, features):
     return ts, metric["stack"] if metric else None
 
 
+def hal_features(features):
+    """The row's features with its asymmetric crypto on `krabi-crypto-hal`
+    software machines (`footprint_handshakes::hal`)."""
+    return features + (["hal-rsa"] if "rsa" in features else ["hal"])
+
+
+def delta(value, base):
+    return value - base if None not in (value, base) else None
+
+
+def cell(value, scale=1, fmt="{}"):
+    return "-" if value is None else fmt.format(value / scale if scale != 1 else value)
+
+
 def main():
     failures = []
     rendered_rows = []
@@ -188,23 +202,35 @@ def main():
             real_text, real_stack = measure(
                 target_dir, target_triple, example, no_default, features
             )
-            if None in (baseline_text, real_text, baseline_stack, real_stack):
+            hal_text, hal_stack = measure(
+                target_dir, target_triple, example, no_default, hal_features(features)
+            )
+            if None in (baseline_text, baseline_stack):
+                failures.append(f"{label}/{example}: incomplete baseline")
+            if None in (real_text, real_stack):
                 failures.append(f"{label}/{example}: incomplete measurement")
-                rendered_rows.append((label, suite, sig, "-", "-"))
-                continue
-            dtext_kib = (real_text - baseline_text) / 1024
-            dstack = real_stack - baseline_stack
-            rendered_rows.append((label, suite, sig, f"{dtext_kib:.1f}", f"{dstack}"))
+            if None in (hal_text, hal_stack):
+                failures.append(f"{label}/{example} (hal): incomplete measurement")
+            rendered_rows.append((
+                label, suite, sig,
+                delta(real_text, baseline_text), delta(hal_text, baseline_text),
+                delta(real_stack, baseline_stack), delta(hal_stack, baseline_stack),
+            ))
 
     print()
     print("Values are real-minus-baseline deltas: the incremental flash and stack")
     print("cost of krabitls + the AEAD + the sig-verify path over the harness floor.")
+    print("`hal` runs the row's verification, key exchange and client signature on")
+    print("`krabi-crypto-hal` software machines; `built-in` on krabitls's backends.")
     print()
-    print("| Target   | Suite             | Sig          | .text (KiB) | Stack (B) |")
-    print("|----------|-------------------|--------------|------------:|----------:|")
-    for label, suite, sig, dtext, dstack in rendered_rows:
+    print("| Target   | Suite             | Sig          | .text built-in (KiB) | .text hal (KiB) | Δ .text (B) | Stack built-in (B) | Stack hal (B) | Δ stack (B) |")
+    print("|----------|-------------------|--------------|---------------------:|----------------:|------------:|-------------------:|--------------:|------------:|")
+    for label, suite, sig, text, hal_text, stack, hal_stack in rendered_rows:
         print(
-            f"| {label:<8} | {suite:<17} | {sig:<12} | {dtext:>11} | {dstack:>9} |"
+            f"| {label:<8} | {suite:<17} | {sig:<12} "
+            f"| {cell(text, 1024, '{:.1f}'):>20} | {cell(hal_text, 1024, '{:.1f}'):>15} "
+            f"| {cell(delta(hal_text, text)):>11} "
+            f"| {cell(stack):>18} | {cell(hal_stack):>13} | {cell(delta(hal_stack, stack)):>11} |"
         )
 
     if failures:

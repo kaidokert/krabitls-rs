@@ -3,9 +3,9 @@
 use crate::ClientHelloError;
 use crate::client_flight::{ClientAuthPolicy, ClientAuthSign};
 use crate::connection::ConnectionError;
-use crate::connection::Init;
-use crate::connection::TlsConnection;
-use crate::traits::verify_provider::{MaybeEcdsaBackend, VerifierBackend};
+use crate::connection::{Init, KeyShares, TlsConnection};
+use crate::traits::KxError;
+use crate::traits::verify_provider::{MaybeEcdsaBackend, MaybeRsaBackend, VerifierBackend};
 use crate::traits::verify_strategy::VerifyStrategy;
 use crate::traits::{KxBackend, KxGroup};
 
@@ -16,6 +16,21 @@ use super::scratch::{
     client_auth_send_floor,
 };
 use super::{ClientConfig, ClientParams, ConfigSuitePolicy, RuntimeSuitePolicy, Transport};
+
+#[cfg(all(feature = "x25519-group", not(feature = "mlkem")))]
+type X25519Of<C> = <<C as ClientConfig>::Kx as KxBackend<<C as ClientConfig>::Machine>>::X25519;
+#[cfg(feature = "mlkem")]
+type HybridOf<C> =
+    <<C as ClientConfig>::Kx as KxBackend<<C as ClientConfig>::Machine>>::X25519MlKem768;
+#[cfg(feature = "p256-group")]
+type P256Of<C> = <<C as ClientConfig>::Kx as KxBackend<<C as ClientConfig>::Machine>>::P256;
+
+fn generate_failure(e: KxError) -> HandshakeError {
+    match e {
+        KxError::Machine => HandshakeError::Connection(ConnectionError::KeyExchangeMachine),
+        KxError::Rng | KxError::BadShare => HandshakeError::Rng,
+    }
+}
 
 /// TLS 1.3 client handle.
 ///
@@ -78,6 +93,10 @@ where
     ///   violations.
     /// - [`ConnectError::UnexpectedEof`] when the transport returns
     ///   `Ok(0)` mid-handshake.
+    ///
+    /// The transcript hash, the key schedule and the record AEAD run on
+    /// `C::Machine::default()`.
+    /// [`connect_on`](Self::connect_on) takes the machine instead.
     pub fn connect<R, A>(
         params: &ClientParams<'_, V, A>,
         scratch: &'s mut Scratch<FLIGHT, RECV, SEND>,
@@ -87,78 +106,123 @@ where
     where
         R: rand_core::TryCryptoRng,
         V: VerifyStrategy<C::Verifiers>,
-        A: ClientAuthSign<R>,
+        A: ClientAuthSign<R, C::Machine>,
+        C::Machine: Default,
+    {
+        Self::connect_on(C::Machine::default(), params, scratch, transport, rng)
+    }
+
+    /// [`connect`](Self::connect) on `machine`, which the stream holds until
+    /// it is dropped. Pass `&mut` a board's machine to get it back.
+    pub fn connect_on<R, A>(
+        mut machine: C::Machine,
+        params: &ClientParams<'_, V, A>,
+        scratch: &'s mut Scratch<FLIGHT, RECV, SEND>,
+        transport: T,
+        rng: &mut R,
+    ) -> Result<Self, ConnectError<T::Error>>
+    where
+        R: rand_core::TryCryptoRng,
+        V: VerifyStrategy<C::Verifiers>,
+        A: ClientAuthSign<R, C::Machine>,
     {
         validate_construction::<_, _, RECV, SEND>(params)?;
 
         let mut client_random = [0u8; 32];
         rng.try_fill_bytes(&mut client_random)
             .map_err(|_| HandshakeError::Rng)?;
-        // Primary key-exchange keypair, drawn via the config's `KX` backend.
-        // Generated before `session_id` so the deterministic fixture entropy
-        // stream keeps its stable prefix. Under `mlkem` the X25519MLKEM768
-        // composite group draws the X25519 scalar then the ML-KEM keypair in one
-        // `generate` and yields the `ek || X25519 pub` client share; the standalone
-        // X25519 group covers the non-hybrid build.
-        #[cfg(all(feature = "x25519-kx", not(feature = "mlkem")))]
-        let (x25519_ecdhe, x25519_share) = <<C::Kx as KxBackend>::X25519 as KxGroup>::generate(rng)
-            .map_err(|_| HandshakeError::Rng)?;
+        // Primary key-exchange keypair, drawn via the config's `KX` backend on
+        // the machine. Generated before `session_id` so the deterministic
+        // fixture entropy stream keeps its stable prefix. Under `mlkem` the
+        // X25519MLKEM768 composite group draws the X25519 scalar then the ML-KEM
+        // keypair in one `generate` and yields the `ek || X25519 pub` client
+        // share; the standalone X25519 group covers the non-hybrid build.
+        #[cfg(all(feature = "x25519-group", not(feature = "mlkem")))]
+        let (x25519, x25519_share) =
+            X25519Of::<C>::generate(&mut machine, rng).map_err(generate_failure)?;
         #[cfg(feature = "mlkem")]
-        let (mlkem, hybrid_share) =
-            <<C::Kx as KxBackend>::X25519MlKem768 as KxGroup>::generate(rng)
-                .map_err(|_| HandshakeError::Rng)?;
+        let (hybrid, hybrid_share) =
+            HybridOf::<C>::generate(&mut machine, rng).map_err(generate_failure)?;
         // 32-byte legacy_session_id for middlebox-compatibility mode (RFC 8446
         // §D.4), only when opted in. Drawn after the primary keypair so the
         // deterministic fixture entropy stream stays a stable prefix.
-        let session_id = if params.middlebox_compat {
+        let mut session_id = None;
+        let drawn = if params.middlebox_compat {
             let mut id = [0u8; 32];
-            rng.try_fill_bytes(&mut id)
-                .map_err(|_| HandshakeError::Rng)?;
-            Some(id)
+            let drawn = rng.try_fill_bytes(&mut id);
+            session_id = Some(id);
+            drawn.map_err(|_| HandshakeError::Rng)
         } else {
-            None
+            Ok(())
         };
-
         // Ephemeral secp256r1 keypair for the P-256 key_share (a second group
-        // when X25519 is primary, or the primary group when `x25519-kx` is off).
+        // when X25519 is primary, or the primary group when `x25519-group` is off).
         // Drawn last so existing entropy streams stay stable.
-        #[cfg(feature = "p256-kx")]
-        let (ecdhe, p256_share) = <<C::Kx as KxBackend>::P256 as KxGroup>::generate(rng)
-            .map_err(|_| HandshakeError::Rng)?;
+        #[cfg(feature = "p256-group")]
+        let (p256, p256_share) = match drawn
+            .and_then(|()| P256Of::<C>::generate(&mut machine, rng).map_err(generate_failure))
+        {
+            Ok(generated) => generated,
+            Err(e) => {
+                #[cfg(all(feature = "x25519-group", not(feature = "mlkem")))]
+                X25519Of::<C>::discard(&mut machine, x25519);
+                #[cfg(feature = "mlkem")]
+                HybridOf::<C>::discard(&mut machine, hybrid);
+                return Err(e.into());
+            }
+        };
+        #[cfg(not(feature = "p256-group"))]
+        if let Err(e) = drawn {
+            #[cfg(not(feature = "mlkem"))]
+            X25519Of::<C>::discard(&mut machine, x25519);
+            #[cfg(feature = "mlkem")]
+            HybridOf::<C>::discard(&mut machine, hybrid);
+            return Err(e.into());
+        }
+
+        let shares = KeyShares::new(
+            #[cfg(all(feature = "x25519-group", not(feature = "mlkem")))]
+            x25519,
+            #[cfg(feature = "mlkem")]
+            hybrid,
+            #[cfg(feature = "p256-group")]
+            p256,
+        );
+        let init = TlsConnection::<Init<C::Kx, C::Machine>, C::Machine>::new(
+            &mut machine,
+            client_random,
+            shares,
+        )
+        .map_err(HandshakeError::Connection)?;
 
         // Hybrid share layout is `ML-KEM ek || X25519 pub`; the writer emits each
         // piece separately.
         #[cfg(feature = "mlkem")]
-        let mlkem_ek: &[u8; crate::backends::mlkem::MLKEM768_EK_BYTES] = hybrid_share
+        let mlkem_ek: Option<&[u8; crate::backends::mlkem::MLKEM768_EK_BYTES]> = hybrid_share
             .as_slice()
             .get(..crate::backends::mlkem::MLKEM768_EK_BYTES)
-            .and_then(|s| s.try_into().ok())
-            .ok_or(HandshakeError::Rng)?;
+            .and_then(|s| s.try_into().ok());
         #[cfg(feature = "mlkem")]
-        let x25519_pub: &[u8; 32] = hybrid_share
+        let x25519_pub: Option<&[u8; 32]> = hybrid_share
             .as_slice()
             .get(crate::backends::mlkem::MLKEM768_EK_BYTES..)
-            .and_then(|s| s.try_into().ok())
-            .ok_or(HandshakeError::Rng)?;
-        #[cfg(all(feature = "p256-kx", feature = "x25519-kx"))]
-        let p256_pub: &[u8; crate::backends::ecdhe::P256_SHARE_BYTES] = p256_share
-            .as_slice()
-            .try_into()
-            .map_err(|_| HandshakeError::Rng)?;
+            .and_then(|s| s.try_into().ok());
+        #[cfg(feature = "mlkem")]
+        let (Some(mlkem_ek), Some(x25519_pub)) = (mlkem_ek, x25519_pub) else {
+            init.discard(&mut machine);
+            return Err(HandshakeError::Rng.into());
+        };
+        #[cfg(all(feature = "p256-group", feature = "x25519-group"))]
+        let Ok(p256_pub) =
+            <&[u8; crate::consts::P256_SHARE_BYTES]>::try_from(p256_share.as_slice())
+        else {
+            init.discard(&mut machine);
+            return Err(HandshakeError::Rng.into());
+        };
 
         let our_recv_limit =
             TlsEngine::<'_, C, FLIGHT, RECV, SEND, MAX_CHAIN>::default_our_recv_limit();
         let suites = effective_suite_list::<C>(params.suite_policy);
-        let init = TlsConnection::<Init<C::Kx>, C::Hkdf>::new(
-            client_random,
-            #[cfg(all(feature = "x25519-kx", not(feature = "mlkem")))]
-            x25519_ecdhe,
-            #[cfg(feature = "mlkem")]
-            mlkem,
-            #[cfg(feature = "p256-kx")]
-            ecdhe,
-        );
-
         let () = <C::Verifiers as VerifierBackend>::OFFERS_A_SCHEME;
         let opts = crate::ClientHelloOptions {
             hostname: Some(params.hostname.as_bytes()),
@@ -166,37 +230,41 @@ where
             session_id: session_id.as_ref(),
             alpn: params.alpn,
             suites,
+            omit_ecdsa_p256: !<C::Verifiers as MaybeEcdsaBackend>::OFFERS_ECDSA_P256,
             omit_ecdsa_p384: !<C::Verifiers as MaybeEcdsaBackend>::OFFERS_ECDSA_P384,
             omit_ed25519: !<C::Verifiers as VerifierBackend>::OFFERS_ED25519,
+            omit_rsa: !<C::Verifiers as MaybeRsaBackend>::OFFERS_RSA,
             #[cfg(feature = "mlkem")]
             mlkem_ek: Some(mlkem_ek),
             // P-256 rides as a second key_share only when X25519 is primary;
             // when it IS the primary group it's passed as `primary_pub` instead
             // (and the `p256_pub` field doesn't exist in that config).
-            #[cfg(all(feature = "p256-kx", feature = "x25519-kx"))]
+            #[cfg(all(feature = "p256-group", feature = "x25519-group"))]
             p256_pub: Some(p256_pub),
         };
         // Primary key_share DH public: the trailing X25519 point of the hybrid
         // share under `mlkem`, the 32-byte X25519 point otherwise, or the 65-byte
         // P-256 SEC1 point in a P-256-primary build.
-        #[cfg(all(feature = "x25519-kx", not(feature = "mlkem")))]
+        #[cfg(all(feature = "x25519-group", not(feature = "mlkem")))]
         let primary_pub: &[u8] = x25519_share.as_slice();
         #[cfg(feature = "mlkem")]
         let primary_pub: &[u8] = x25519_pub;
-        #[cfg(not(feature = "x25519-kx"))]
+        #[cfg(not(feature = "x25519-group"))]
         let primary_pub: &[u8] = p256_share.as_slice();
         let (ch_len, wait_sh) = init
-            .write_client_hello_to_slice_with(&mut scratch.ch, primary_pub, &opts)
+            .write_client_hello_to_slice_with(&mut machine, &mut scratch.ch, primary_pub, &opts)
             .map_err(map_client_hello_error)?;
 
         // Direct transmit because the Send-event path only carries protected records.
         let mut transport = transport;
-        transport
-            .write_all(&scratch.ch[..ch_len])
-            .map_err(ConnectError::Io)?;
+        if let Err(e) = transport.write_all(&scratch.ch[..ch_len]) {
+            wait_sh.discard(&mut machine);
+            return Err(ConnectError::Io(e));
+        }
 
         let mut engine = TlsEngine::<C, FLIGHT, RECV, SEND, MAX_CHAIN>::new(
             scratch,
+            machine,
             EngineState::WaitServerHello(wait_sh),
             our_recv_limit,
             RecordSizeLimit::DEFAULT,
@@ -457,7 +525,7 @@ where
     T: Transport,
     C: ClientConfig,
     V: VerifyStrategy<C::Verifiers>,
-    A: ClientAuthSign<R>,
+    A: ClientAuthSign<R, C::Machine>,
     R: rand_core::TryCryptoRng + ?Sized,
 {
     loop {
@@ -670,7 +738,7 @@ impl<E: embedded_io::Error + 'static> embedded_io::Error for StreamError<E> {
     test,
     feature = "cipher-aes",
     not(feature = "chacha20"),
-    not(feature = "rsa")
+    not(feature = "rsa-certs")
 ))]
 mod tests {
     use super::*;
@@ -681,7 +749,7 @@ mod tests {
     use crate::consts::{CT_APPLICATION_DATA, CT_HANDSHAKE, HS_KEY_UPDATE};
     use crate::newtype::Secret;
 
-    type AppConn = TlsConnection<AppData<Aes128GcmSha256>, RustCrypto>;
+    type AppConn = TlsConnection<AppData<Aes128GcmSha256, RustCrypto>, RustCrypto>;
     type Stream<'s> =
         TlsStream<'s, MockIo<'s>, DefaultConfig, DefaultVerify, 16384, 16645, 4096, 8>;
 
@@ -736,7 +804,14 @@ mod tests {
 
     /// `(c_ap, s_ap)` secrets; the server is the mirror with these swapped.
     fn app_conn(c: u8, s: u8) -> AppConn {
-        AppConn::from_app_secrets(Secret::from([c; 32]), Secret::from([s; 32]), 0, 0).unwrap()
+        AppConn::from_app_secrets(
+            &mut RustCrypto,
+            Secret::from([c; 32]),
+            Secret::from([s; 32]),
+            0,
+            0,
+        )
+        .unwrap()
     }
 
     /// A server `KeyUpdate(update_requested=1)` mid-stream is handled
@@ -749,11 +824,19 @@ mod tests {
         // front: KeyUpdate(1) under gen-0 send keys, then app data under gen-1.
         let mut server = app_conn(0x43, 0x42);
         let mut ku = [0u8; 32];
-        let ku_n = server.encrypt_key_update(true, &mut ku).unwrap().len();
-        server.apply_send_key_update().unwrap();
+        let ku_n = server
+            .encrypt_key_update(&mut RustCrypto, true, &mut ku)
+            .unwrap()
+            .len();
+        server.apply_send_key_update(&mut RustCrypto).unwrap();
         let mut app = [0u8; 96];
         let app_n = server
-            .encrypt_record(b"post-update payload", CT_APPLICATION_DATA, &mut app)
+            .encrypt_record(
+                &mut RustCrypto,
+                b"post-update payload",
+                CT_APPLICATION_DATA,
+                &mut app,
+            )
             .unwrap()
             .len();
         let mut server_stream = [0u8; 160];
@@ -764,6 +847,7 @@ mod tests {
         let mut scratch = DefaultScratch::new();
         let engine = TlsEngine::new(
             &mut scratch,
+            RustCrypto,
             EngineState::<DefaultConfig>::AppAes(app_conn(0x42, 0x43)),
             RecordSizeLimit::from_clamped(16384),
             RecordSizeLimit::from_clamped(16384),
@@ -798,6 +882,7 @@ mod tests {
         let mut scratch = DefaultScratch::new();
         let engine = TlsEngine::new(
             &mut scratch,
+            RustCrypto,
             EngineState::<DefaultConfig>::AppAes(app_conn(0x42, 0x43)),
             RecordSizeLimit::from_clamped(16384),
             RecordSizeLimit::from_clamped(16384),
@@ -825,6 +910,7 @@ mod tests {
         let mut scratch = DefaultScratch::new();
         let engine = TlsEngine::new(
             &mut scratch,
+            RustCrypto,
             EngineState::<DefaultConfig>::AppAes(app_conn(0x42, 0x43)),
             RecordSizeLimit::from_clamped(16384),
             RecordSizeLimit::from_clamped(16384),

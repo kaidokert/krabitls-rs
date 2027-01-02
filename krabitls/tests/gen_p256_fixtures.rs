@@ -24,9 +24,9 @@
     feature = "cipher-aes",
     feature = "p256-kx",
     not(feature = "chacha20"),
-    not(feature = "rsa"),
+    not(feature = "rsa-certs"),
     not(feature = "mldsa"),
-    not(feature = "ecdsa"),
+    not(feature = "ecdsa-certs"),
     not(feature = "mlkem")
 ))]
 

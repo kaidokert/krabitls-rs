@@ -74,6 +74,12 @@ jobs:
           - "cert-der,cipher-aes,rsa,ecdsa,p256-kx,backend-matrix" # bnum/crypto-bigint carrier matrix (incl. ECDH KAT)
           - "cert-der,cipher-aes,rsa,rsa_pss_only,x25519-kx"                 # PSS-only cert path
           - "cert-der,cipher-aes,jedisct,x25519-kx"                          # jedisct HKDF backend
+          - "cert-der,cipher-aes,rsa-crypto-hal,x25519-kx"                 # RSA verify on a krabi-crypto-hal machine, no software RSA
+          - "cert-der,cipher-aes,rsa-crypto-hal,rsa_pss_only,x25519-kx" # the same, PSS only
+          - "cert-der,cipher-aes,rsa-crypto-hal,rsa-1024,rsa-3072,rsa-4096,x25519-kx" # the same, every modulus width
+          - "cert-der,cipher-aes,rsa,rsa-crypto-hal,rsa-1024,rsa-3072,rsa-4096,x25519-kx" # the machine beside the software verifier
+          - "cert-der,cipher-aes,rsa-certs,x25519-kx"                        # RSA certificates with no verifier in the built-in backend
+          - "cert-der,cipher-aes,x25519-group,p256-group,ecdsa-certs,rsa-crypto-hal" # every public-key operation on the machine
           - "cert-der,cipher-aes,ip-host,x25519-kx"                          # IP-literal SAN matching
     steps:
     - uses: actions/checkout@v7
@@ -90,6 +96,43 @@ jobs:
     - name: Test
       run: cargo test --manifest-path=krabitls/Cargo.toml --no-default-features --features "${{ matrix.profile }}${{ matrix.carrier }}"
 
+  # krabitls's test targets always build with `ed25519`, so the library
+  # without it is linted here and run through `krabitls_p256_probe` and
+  # `krabitls_hal_probe`.
+  no-ed25519:
+    name: no-ed25519 [${{ matrix.features }}]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        features:
+          - "cert-der,cipher-aes,p256-kx,ecdsa"
+          - "cipher-aes,p256-kx,ecdsa,rsa"
+          - "cert-der,cipher-aes,p256-kx,mldsa"
+          - "cert-der,cipher-aes,p256-kx,ecdsa,bigint-heapless"
+          - "cert-der,cipher-aes,p256-kx,mldsa,bigint-heapless"
+          - "cert-der,cipher-aes,x25519-group,p256-group,ecdsa-certs,rsa-crypto-hal"
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: no-ed25519-${{ matrix.features }}
+    - name: Clippy (library only)
+      run: cargo clippy --manifest-path=krabitls/Cargo.toml --no-default-features --features "${{ matrix.features }}" --lib -- -D warnings
+    - name: Clippy (probe)
+      run: cargo clippy --manifest-path=krabitls_p256_probe/Cargo.toml --all-targets -- -D warnings
+    - name: Test (probe)
+      run: cargo test --manifest-path=krabitls_p256_probe/Cargo.toml
+    - name: Clippy (hal probe)
+      run: cargo clippy --manifest-path=krabitls_hal_probe/Cargo.toml --all-targets -- -D warnings
+    - name: Test (hal probe)
+      run: cargo test --manifest-path=krabitls_hal_probe/Cargo.toml
+
   # Own job, not a `krabitls` matrix cell, so it isn't multiplied by the
   # fixed/heapless axis.
   carrier-swap:
@@ -100,7 +143,9 @@ jobs:
       matrix:
         include:
           - carrier: crypto-bigint
-            features: "cert-der,cipher-aes,rsa,rsa-1024,rsa-3072,rsa-4096,ecdsa,p256-kx,carrier-crypto-bigint"
+            features: "cert-der,cipher-aes,rsa,rsa-1024,rsa-3072,rsa-4096,ecdsa,x25519-kx,p256-kx,carrier-crypto-bigint"
+          - carrier: crypto-bigint-x25519
+            features: "cert-der,cipher-aes,rsa,rsa-1024,rsa-3072,rsa-4096,ecdsa,x25519-kx,carrier-crypto-bigint"
           - carrier: bnum
             features: "cert-der,cipher-aes,rsa,rsa-1024,rsa-4096,carrier-bnum,x25519-kx"
     steps:

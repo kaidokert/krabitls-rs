@@ -1,29 +1,29 @@
 //! Parse and verify the encrypted TLS 1.3 server flight.
 
-#[cfg(feature = "ecdsa")]
-use crate::backends::ecdsa_verify::EcdsaDerSig;
+#[cfg(feature = "ecdsa-certs")]
+use crate::backends::ecdsa_sig::EcdsaDerSig;
 #[cfg(feature = "mldsa")]
 use crate::backends::mldsa_verify::MlDsaSig;
-#[cfg(feature = "rsa")]
-use crate::backends::rsa_verify::RsaSig;
+#[cfg(feature = "rsa-certs")]
+use crate::backends::rsa_sig::RsaSig;
 use crate::consts::SIG_SCHEME_ED25519;
-#[cfg(feature = "rsa")]
+#[cfg(feature = "rsa-certs")]
 use crate::consts::SIG_SCHEME_RSA_PSS_RSAE_SHA256;
 use crate::consts::{
     EXT_SIGNATURE_ALGORITHMS, HS_CERTIFICATE, HS_CERTIFICATE_REQUEST, HS_CERTIFICATE_VERIFY,
     HS_ENCRYPTED_EXTENSIONS, HS_FINISHED,
 };
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "ecdsa-certs")]
 use crate::consts::{SIG_SCHEME_ECDSA_P256, SIG_SCHEME_ECDSA_P384};
 #[cfg(feature = "mldsa")]
 use crate::consts::{SIG_SCHEME_MLDSA44, SIG_SCHEME_MLDSA65, SIG_SCHEME_MLDSA87};
 use crate::hkdf::{HkdfLabelError, TranscriptError, TranscriptHash, hkdf_expand_label};
 use crate::newtype::{Secret, TranscriptDigest, ZeroBuf};
+use crate::traits::verify_provider::{VerifiesOn, VerifyError, VerifyOn};
 use crate::traits::verify_strategy::PreparedVerifier;
-use crate::traits::{CertParseError, CertView, HkdfSha256, VerifierBackend};
+use crate::traits::{CertParseError, CertView, Machine};
 #[cfg(feature = "mldsa")]
 use krabipqc::{ml_dsa_44, ml_dsa_65, ml_dsa_87};
-use signature::Verifier as _;
 use subtle::ConstantTimeEq;
 
 /// Parsed server-flight messages, borrowing into decrypted plaintext.
@@ -76,6 +76,8 @@ pub enum FlightError {
     /// `Ed25519::verify` returned false for `CertificateVerify`.
     #[error("CertificateVerify signature did not verify")]
     CertVerifyInvalid,
+    #[error("the machine failed while verifying CertificateVerify")]
+    CertVerifyMachine,
 
     /// `Finished.verify_data` length wasn't 32 bytes.
     #[error("Finished verify_data length was not 32 bytes")]
@@ -366,7 +368,8 @@ fn read_u24(b: &[u8]) -> u32 {
 /// matches the leaf's SPKI ([`PreparedVerifier::matches_cert`]), so the
 /// `(scheme, prepared)` pairing here suffices to bind the signature to
 /// the certified leaf.
-pub(crate) fn verify_certificate_verify_with_prepared<P: VerifierBackend>(
+pub(crate) fn verify_certificate_verify_with_prepared<H: Machine, P: VerifiesOn<H>>(
+    machine: &mut H,
     prepared: &PreparedVerifier<P>,
     transcript_hash_ch_through_cert: &TranscriptDigest,
     cv_body: &[u8],
@@ -389,24 +392,22 @@ pub(crate) fn verify_certificate_verify_with_prepared<P: VerifierBackend>(
     signed.extend_from_slice(&[0u8])?;
     signed.extend_from_slice(transcript_hash_ch_through_cert.as_bytes())?;
 
-    match (scheme, prepared) {
+    let verdict = match (scheme, prepared) {
         (SIG_SCHEME_ED25519, PreparedVerifier::Ed25519(v)) => {
             let Ok(signature) = <&[u8; 64]>::try_from(sig_bytes) else {
                 return Err(FlightError::WrongSignatureLength);
             };
-            v.verify(&signed, signature)
-                .map_err(|_| FlightError::CertVerifyInvalid)
+            v.verify_on(machine, &signed, signature)
         }
-        #[cfg(feature = "rsa")]
-        (SIG_SCHEME_RSA_PSS_RSAE_SHA256, PreparedVerifier::Rsa(v)) => v
-            .verify(
-                &signed,
-                &RsaSig {
-                    scheme: crate::traits::cert::RsaCertSigAlg::PssSha256,
-                    bytes: sig_bytes,
-                },
-            )
-            .map_err(|_| FlightError::CertVerifyInvalid),
+        #[cfg(feature = "rsa-certs")]
+        (SIG_SCHEME_RSA_PSS_RSAE_SHA256, PreparedVerifier::Rsa(v)) => v.verify_on(
+            machine,
+            &signed,
+            &RsaSig {
+                scheme: crate::traits::cert::RsaCertSigAlg::PssSha256,
+                bytes: sig_bytes,
+            },
+        ),
         // Bind each scheme codepoint to its parameter set: a peer must not label
         // the CertificateVerify with a different ML-DSA scheme than the leaf key
         // signs.
@@ -423,25 +424,29 @@ pub(crate) fn verify_certificate_verify_with_prepared<P: VerifierBackend>(
             if sig_bytes.len() != expected {
                 return Err(FlightError::UnexpectedSignatureScheme(scheme));
             }
-            v.verify(&signed, &MlDsaSig(sig_bytes))
-                .map_err(|_| FlightError::CertVerifyInvalid)
+            v.verify_on(machine, &signed, &MlDsaSig(sig_bytes))
         }
         // ECDSA prehashes the signed content internally (SHA-256 for P-256,
         // SHA-384 for P-384); `sig_bytes` is the DER `ECDSA-Sig-Value`.
-        #[cfg(feature = "ecdsa")]
-        (SIG_SCHEME_ECDSA_P256, PreparedVerifier::EcdsaP256(v)) => v
-            .verify(&signed, &EcdsaDerSig(sig_bytes))
-            .map_err(|_| FlightError::CertVerifyInvalid),
-        #[cfg(feature = "ecdsa")]
-        (SIG_SCHEME_ECDSA_P384, PreparedVerifier::EcdsaP384(v)) => v
-            .verify(&signed, &EcdsaDerSig(sig_bytes))
-            .map_err(|_| FlightError::CertVerifyInvalid),
-        _ => Err(FlightError::UnexpectedSignatureScheme(scheme)),
-    }
+        #[cfg(feature = "ecdsa-certs")]
+        (SIG_SCHEME_ECDSA_P256, PreparedVerifier::EcdsaP256(v)) => {
+            v.verify_on(machine, &signed, &EcdsaDerSig(sig_bytes))
+        }
+        #[cfg(feature = "ecdsa-certs")]
+        (SIG_SCHEME_ECDSA_P384, PreparedVerifier::EcdsaP384(v)) => {
+            v.verify_on(machine, &signed, &EcdsaDerSig(sig_bytes))
+        }
+        _ => return Err(FlightError::UnexpectedSignatureScheme(scheme)),
+    };
+    verdict.map_err(|e| match e {
+        VerifyError::BadSignature => FlightError::CertVerifyInvalid,
+        VerifyError::Machine => FlightError::CertVerifyMachine,
+    })
 }
 
 /// Verify a server `Finished` body.
-pub(crate) fn verify_server_finished<H: HkdfSha256>(
+pub(crate) fn verify_server_finished<H: Machine>(
+    machine: &mut H,
     s_hs_traffic_secret: &Secret,
     transcript_hash_ch_through_cv: &TranscriptDigest,
     finished_body: &[u8],
@@ -450,15 +455,20 @@ pub(crate) fn verify_server_finished<H: HkdfSha256>(
         return Err(FlightError::FinishedWrongLength);
     }
     let mut finished_key = ZeroBuf::<32>::new([0; 32]);
-    hkdf_expand_label::<H>(
+    hkdf_expand_label(
+        machine,
         s_hs_traffic_secret.as_bytes(),
         b"finished",
         &[],
         &mut finished_key[..],
     )
     .map_err(FlightError::HkdfLabel)?;
-    let expected = H::extract(&finished_key[..], transcript_hash_ch_through_cv.as_bytes())
-        .map_err(HkdfLabelError::from)?;
+    let expected = crate::hkdf::extract(
+        machine,
+        &finished_key[..],
+        transcript_hash_ch_through_cv.as_bytes(),
+    )
+    .map_err(HkdfLabelError::from)?;
     // `subtle::ct_eq` is the canonical CT primitive. A hand-rolled `diff |=`
     // loop is legal for LLVM to vectorize / lower to `memcmp`, which would
     // destroy the constant-time property.
@@ -488,7 +498,8 @@ pub(crate) struct ServerFlightVerified<'a> {
 // signature verify) in its own frame so it does not union into the handshake
 // driver's frame and inflate peak stack.
 #[inline(never)]
-pub(crate) fn verify_server_flight<'a, H: HkdfSha256, P: VerifierBackend>(
+pub(crate) fn verify_server_flight<'a, H: Machine, P: VerifiesOn<H>>(
+    machine: &mut H,
     transcript: &mut TranscriptHash<H>,
     plaintext: &'a [u8],
     s_hs_traffic_secret: &Secret,
@@ -497,23 +508,28 @@ pub(crate) fn verify_server_flight<'a, H: HkdfSha256, P: VerifierBackend>(
 ) -> Result<ServerFlightVerified<'a>, FlightError> {
     let flight = parse_server_flight(plaintext)?;
 
-    transcript.update(flight.ee_full);
+    transcript.update(machine, flight.ee_full)?;
     if let Some(creq) = flight.cert_request_full {
-        transcript.update(creq);
+        transcript.update(machine, creq)?;
     }
-    transcript.update(flight.cert_full);
-    let th_after_cert = transcript.snapshot()?;
-    verify_certificate_verify_with_prepared::<P>(prepared, &th_after_cert, flight.cv_body)?;
+    transcript.update(machine, flight.cert_full)?;
+    let th_after_cert = transcript.snapshot(machine)?;
+    verify_certificate_verify_with_prepared::<H, P>(
+        machine,
+        prepared,
+        &th_after_cert,
+        flight.cv_body,
+    )?;
 
-    transcript.update(flight.cv_full);
-    let th_after_cv = transcript.snapshot()?;
-    verify_server_finished::<H>(s_hs_traffic_secret, &th_after_cv, flight.fin_body)?;
+    transcript.update(machine, flight.cv_full)?;
+    let th_after_cv = transcript.snapshot(machine)?;
+    verify_server_finished(machine, s_hs_traffic_secret, &th_after_cv, flight.fin_body)?;
 
-    transcript.update(flight.fin_full);
+    transcript.update(machine, flight.fin_full)?;
 
     let server_pubkey = match leaf_view {
         CertView::Ed25519 { pubkey, .. } => ServerPubkey::ed25519(**pubkey),
-        #[cfg(feature = "rsa")]
+        #[cfg(feature = "rsa-certs")]
         CertView::Rsa {
             modulus, exponent, ..
         } => ServerPubkey::Rsa {
@@ -522,9 +538,9 @@ pub(crate) fn verify_server_flight<'a, H: HkdfSha256, P: VerifierBackend>(
         },
         #[cfg(feature = "mldsa")]
         CertView::MlDsa { pubkey, .. } => ServerPubkey::MlDsa(pubkey),
-        #[cfg(feature = "ecdsa")]
+        #[cfg(feature = "ecdsa-certs")]
         CertView::EcdsaP256 { pubkey, .. } => ServerPubkey::EcdsaP256(pubkey),
-        #[cfg(feature = "ecdsa")]
+        #[cfg(feature = "ecdsa-certs")]
         CertView::EcdsaP384 { pubkey, .. } => ServerPubkey::EcdsaP384(pubkey),
     };
     Ok(ServerFlightVerified { server_pubkey })
@@ -533,6 +549,7 @@ pub(crate) fn verify_server_flight<'a, H: HkdfSha256, P: VerifierBackend>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::backends::RustCrypto;
 
     fn framed(ty: u8, body: &[u8]) -> heapless::Vec<u8, 64> {
         let mut v = heapless::Vec::<u8, 64>::new();
@@ -758,11 +775,11 @@ pub(crate) mod tests {
     /// self-signed cert is its own issuer, so the outer-signature check reuses
     /// [`verify_link`] against the leaf itself.
     #[cfg(feature = "cipher-aes")]
-    pub(crate) fn verify_self_signed_cert<C: CertParser, P: VerifierBackend>(
+    pub(crate) fn verify_self_signed_cert<C: CertParser, P: VerifiesOn<RustCrypto>>(
         cert_der: &[u8],
     ) -> Result<CertView<'_>, FlightError> {
         let view = C::parse(cert_der)?;
-        crate::traits::verify_strategy::verify_link::<P>(&view, &view)
+        crate::traits::verify_strategy::verify_link::<_, P>(&mut RustCrypto, &view, &view)
             .map_err(|_| FlightError::CertSelfSignatureInvalid)?;
         Ok(view)
     }
@@ -770,14 +787,15 @@ pub(crate) mod tests {
     /// Verify a `CertificateVerify` body against a cert's SPKI. Test-only wrapper
     /// that prepares the leaf verifier then defers to
     /// [`verify_certificate_verify_with_prepared`].
-    pub(crate) fn verify_certificate_verify<P: VerifierBackend>(
+    pub(crate) fn verify_certificate_verify<P: VerifiesOn<RustCrypto>>(
         cert_view: &CertView<'_>,
         transcript_hash_ch_through_cert: &TranscriptDigest,
         cv_body: &[u8],
     ) -> Result<(), FlightError> {
         let prepared = crate::traits::verify_strategy::prepare_leaf::<P>(cert_view)
             .map_err(|_| FlightError::CertVerifyInvalid)?;
-        verify_certificate_verify_with_prepared::<P>(
+        verify_certificate_verify_with_prepared::<_, P>(
+            &mut RustCrypto,
             &prepared,
             transcript_hash_ch_through_cert,
             cv_body,
@@ -801,6 +819,7 @@ pub(crate) mod tests {
         body[3] = 8;
         assert!(matches!(
             verify_certificate_verify_with_prepared(
+                &mut RustCrypto,
                 &prepared,
                 &TranscriptDigest::new([0x5a; 32]),
                 &body
@@ -858,21 +877,30 @@ pub(crate) mod tests {
                         PreparedVerifier::MlDsa(MlDsaVerifierKey::new(&pk).unwrap());
 
                     let body = cv_body($scheme, &sig);
-                    verify_certificate_verify_with_prepared::<RustCrypto>(&prepared, &td, &body)
-                        .expect("ML-DSA CertificateVerify verifies");
+                    verify_certificate_verify_with_prepared::<_, RustCrypto>(
+                        &mut RustCrypto,
+                        &prepared,
+                        &td,
+                        &body,
+                    )
+                    .expect("ML-DSA CertificateVerify verifies");
 
                     let mut tampered = body.clone();
                     *tampered.last_mut().unwrap() ^= 0xFF;
                     assert!(matches!(
-                        verify_certificate_verify_with_prepared::<RustCrypto>(
-                            &prepared, &td, &tampered
+                        verify_certificate_verify_with_prepared::<_, RustCrypto>(
+                            &mut RustCrypto,
+                            &prepared,
+                            &td,
+                            &tampered
                         ),
                         Err(FlightError::CertVerifyInvalid)
                     ));
 
                     let wrong_scheme = cv_body(SIG_SCHEME_ED25519, &sig);
                     assert!(matches!(
-                        verify_certificate_verify_with_prepared::<RustCrypto>(
+                        verify_certificate_verify_with_prepared::<_, RustCrypto>(
+                            &mut RustCrypto,
                             &prepared,
                             &td,
                             &wrong_scheme
@@ -904,7 +932,12 @@ pub(crate) mod tests {
 
             let mislabelled = cv_body(SIG_SCHEME_MLDSA87, &sig);
             assert!(matches!(
-                verify_certificate_verify_with_prepared::<RustCrypto>(&prepared, &td, &mislabelled),
+                verify_certificate_verify_with_prepared::<_, RustCrypto>(
+                    &mut RustCrypto,
+                    &prepared,
+                    &td,
+                    &mislabelled
+                ),
                 Err(FlightError::UnexpectedSignatureScheme(_))
             ));
         }

@@ -31,11 +31,11 @@
 #![cfg(all(
     feature = "chacha20",
     not(feature = "cipher-aes"),
-    not(feature = "rsa"),
+    not(feature = "rsa-certs"),
     not(feature = "mldsa"),
-    not(feature = "ecdsa"),
+    not(feature = "ecdsa-certs"),
     not(feature = "mlkem"),
-    not(feature = "p256-kx"),
+    not(feature = "p256-group"),
     not(feature = "blinding")
 ))]
 

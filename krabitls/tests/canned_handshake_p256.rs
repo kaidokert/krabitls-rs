@@ -12,11 +12,11 @@
     feature = "p256-kx",
     // The capture is a P-256-*secondary* handshake (client offered X25519 + P-256,
     // server picked P-256); it needs X25519 in the ClientHello to reproduce.
-    feature = "x25519-kx",
+    feature = "x25519-group",
     not(feature = "chacha20"),
-    not(feature = "rsa"),
+    not(feature = "rsa-certs"),
     not(feature = "mldsa"),
-    not(feature = "ecdsa"),
+    not(feature = "ecdsa-certs"),
     not(feature = "mlkem"),
     // Blinding draws extra keygen entropy, shifting the seed-0 wire bytes off the
     // capture; this byte-golden fixture only reproduces with blinding off.

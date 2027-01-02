@@ -37,18 +37,18 @@ pub enum IdentityError {
 pub enum PinnedPubkey<'a> {
     /// 32-byte raw Ed25519 public key.
     Ed25519([u8; 32]),
-    /// RSA modulus + exponent. Available with `feature = "rsa"`.
-    #[cfg(feature = "rsa")]
+    /// RSA modulus + exponent. Available with `feature = "rsa-certs"`.
+    #[cfg(feature = "rsa-certs")]
     Rsa { modulus: &'a [u8], exponent: u32 },
     /// Raw ML-DSA public key (1312/1952/2592 B by parameter set). Available
     /// with `feature = "mldsa"`.
     #[cfg(feature = "mldsa")]
     MlDsa(&'a [u8]),
-    /// 65-byte SEC1 uncompressed P-256 point. Available with `feature = "ecdsa"`.
-    #[cfg(feature = "ecdsa")]
+    /// 65-byte SEC1 uncompressed P-256 point. Available with `feature = "ecdsa-certs"`.
+    #[cfg(feature = "ecdsa-certs")]
     EcdsaP256([u8; 65]),
-    /// 97-byte SEC1 uncompressed P-384 point. Available with `feature = "ecdsa"`.
-    #[cfg(feature = "ecdsa")]
+    /// 97-byte SEC1 uncompressed P-384 point. Available with `feature = "ecdsa-certs"`.
+    #[cfg(feature = "ecdsa-certs")]
     EcdsaP384([u8; 97]),
     /// Uninhabited lifetime sentinel: binds `'a` in builds where no other
     /// variant borrows it (Ed25519-only). The `Infallible` field makes the
@@ -62,7 +62,7 @@ impl<'a> PinnedPubkey<'a> {
     /// Convert to the owned form held by the verify strategy. Fails when an
     /// `Rsa`/`MlDsa` variant carries key material longer than the owned form's
     /// fixed buffer ([`MAX_RSA_MODULUS_BYTES`] /
-    /// [`MAX_MLDSA_PUBKEY_BYTES`]). Under `not(any(feature = "rsa", feature =
+    /// [`MAX_MLDSA_PUBKEY_BYTES`]). Under `not(any(feature = "rsa-certs", feature =
     /// "mldsa"))` the error enum is uninhabited.
     ///
     /// [`MAX_RSA_MODULUS_BYTES`]: crate::backends::pin_or_self_signed::MAX_RSA_MODULUS_BYTES
@@ -72,15 +72,15 @@ impl<'a> PinnedPubkey<'a> {
     ) -> Result<crate::backends::PinnedPubkeyOwned, crate::backends::PinnedPubkeyOwnedError> {
         match self {
             PinnedPubkey::Ed25519(pk) => Ok(crate::backends::PinnedPubkeyOwned::ed25519(*pk)),
-            #[cfg(feature = "rsa")]
+            #[cfg(feature = "rsa-certs")]
             PinnedPubkey::Rsa { modulus, exponent } => {
                 crate::backends::PinnedPubkeyOwned::rsa(modulus, *exponent)
             }
             #[cfg(feature = "mldsa")]
             PinnedPubkey::MlDsa(pk) => crate::backends::PinnedPubkeyOwned::mldsa(pk),
-            #[cfg(feature = "ecdsa")]
+            #[cfg(feature = "ecdsa-certs")]
             PinnedPubkey::EcdsaP256(pk) => Ok(crate::backends::PinnedPubkeyOwned::ecdsa_p256(*pk)),
-            #[cfg(feature = "ecdsa")]
+            #[cfg(feature = "ecdsa-certs")]
             PinnedPubkey::EcdsaP384(pk) => Ok(crate::backends::PinnedPubkeyOwned::ecdsa_p384(*pk)),
             PinnedPubkey::_Phantom(_, never) => match *never {},
         }
