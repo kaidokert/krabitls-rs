@@ -20,13 +20,14 @@
 // elsewhere.
 #![cfg(all(
     feature = "cipher-aes",
-    not(feature = "rsa"),
+    feature = "x25519-kx",
+    not(feature = "rsa-certs"),
     not(feature = "chacha20"),
     not(feature = "mldsa"),
-    not(feature = "ecdsa"),
+    not(feature = "ecdsa-certs"),
     not(feature = "mlkem"),
     // Replays the X25519 seed-0 fixtures; p256-kx shifts the ClientHello.
-    not(feature = "p256-kx")
+    not(feature = "p256-group")
 ))]
 
 use std::sync::Arc;
@@ -35,8 +36,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use krabitls::backends::RustCrypto;
 use krabitls::client::{
     CertChainView, ClientParams, ConnectError, DefaultConfig, DefaultScratch, DefaultVerify,
-    Ed25519, HandshakeError, PinOrSelfSigned, PreparedVerifier, SafeStrategy, SigVerifierProvider,
-    TlsStream, Trusted, VerifierBackend, VerifyStrategy,
+    Ed25519, HandshakeError, Machine, PinOrSelfSigned, PreparedVerifier, SafeStrategy,
+    SigVerifierProvider, TlsStream, Trusted, VerifierBackend, VerifiesOn, VerifyStrategy,
 };
 use krabitls_fixtures::{CannedTransport, SeededRng};
 
@@ -110,13 +111,18 @@ where
 {
     type Error = S::Error;
 
-    fn verify_chain<'chain, 'src, 'slot>(
+    fn verify_chain<'chain, 'src, 'slot, H>(
         &self,
+        machine: &mut H,
         chain: CertChainView<'chain, 'src>,
         slot: &'slot mut Option<PreparedVerifier<P>>,
-    ) -> Result<Trusted<'slot, P>, Self::Error> {
+    ) -> Result<Trusted<'slot, P>, Self::Error>
+    where
+        H: Machine,
+        P: VerifiesOn<H>,
+    {
         self.count.fetch_add(1, Ordering::Relaxed);
-        self.inner.verify_chain(chain, slot)
+        self.inner.verify_chain(machine, chain, slot)
     }
 }
 
@@ -169,11 +175,16 @@ struct AlwaysReject;
 impl<P: VerifierBackend> VerifyStrategy<P> for AlwaysReject {
     type Error = AlwaysRejectError;
 
-    fn verify_chain<'chain, 'src, 'slot>(
+    fn verify_chain<'chain, 'src, 'slot, H>(
         &self,
+        _machine: &mut H,
         _chain: CertChainView<'chain, 'src>,
         _slot: &'slot mut Option<PreparedVerifier<P>>,
-    ) -> Result<Trusted<'slot, P>, Self::Error> {
+    ) -> Result<Trusted<'slot, P>, Self::Error>
+    where
+        H: Machine,
+        P: VerifiesOn<H>,
+    {
         Err(AlwaysRejectError)
     }
 }
@@ -216,11 +227,16 @@ struct LyingError;
 impl VerifyStrategy<RustCrypto> for LyingStrategy {
     type Error = LyingError;
 
-    fn verify_chain<'chain, 'src, 'slot>(
+    fn verify_chain<'chain, 'src, 'slot, H>(
         &self,
+        _machine: &mut H,
         _chain: CertChainView<'chain, 'src>,
         slot: &'slot mut Option<PreparedVerifier<RustCrypto>>,
-    ) -> Result<Trusted<'slot, RustCrypto>, Self::Error> {
+    ) -> Result<Trusted<'slot, RustCrypto>, Self::Error>
+    where
+        H: Machine,
+        RustCrypto: VerifiesOn<H>,
+    {
         let prepared = PreparedVerifier::ed25519(
             <RustCrypto as SigVerifierProvider<Ed25519>>::prepare(&self.attacker_pubkey)
                 .expect("Ed25519 prepare is infallible"),

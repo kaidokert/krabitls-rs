@@ -10,9 +10,9 @@
 //! carrier trait bounds spelled out; `try_from_be_bytes_vartime` is the one
 //! uniform constructor every carrier implements.
 
-#[cfg(any(feature = "ecdsa", feature = "p256-kx"))]
+#[cfg(any(feature = "ecdsa-certs", feature = "p256-group"))]
 use krabiecdsa::{p256::P256, signing::ecdh_diffie_hellman_ct};
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "ecdsa-certs")]
 use signature::hazmat::PrehashVerifier;
 
 // ── KAT vectors ────────────────────────────────────────────────────────────
@@ -58,7 +58,7 @@ mod ed_kat {
     );
 }
 
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "ecdsa-certs")]
 mod p256_kat {
     use crate::hex_decode;
     // krabiecdsa's own P-256 KAT ("sample message for krabiecdsa").
@@ -137,7 +137,7 @@ ed25519_verify_row!(ed25519_verify_crypto_bigint, crypto_bigint_patched::U512);
 
 // ── ECDSA P-256 verify (vartime) ───────────────────────────────────────────
 
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "ecdsa-certs")]
 macro_rules! p256_verify_row {
     ($name:ident, $t:ty) => {
         #[test]
@@ -153,9 +153,9 @@ macro_rules! p256_verify_row {
     };
 }
 
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "ecdsa-certs")]
 p256_verify_row!(p256_verify_bnum, bnum_patched::types::U256);
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "ecdsa-certs")]
 p256_verify_row!(p256_verify_crypto_bigint, crypto_bigint_patched::U256);
 
 // ── P-256 ECDH (constant-time) — openssl cross-impl KAT ─────────────────────
@@ -163,7 +163,7 @@ p256_verify_row!(p256_verify_crypto_bigint, crypto_bigint_patched::U256);
 // independent implementation. Runs on the shipped `FixedUInt` carrier plus the
 // bnum / crypto-bigint swap carriers.
 
-#[cfg(any(feature = "ecdsa", feature = "p256-kx"))]
+#[cfg(any(feature = "ecdsa-certs", feature = "p256-group"))]
 mod p256_ecdh_kat {
     use crate::hex_decode;
     // openssl-generated: keypairs A (DA/QA) and B (DB/QB); the agreed X-coord
@@ -184,7 +184,7 @@ mod p256_ecdh_kat {
         hex_decode("4b74c350da2837c76bd594bf4887be6d8aaa4665ccc6daf8912d87b571bc7f0a");
 }
 
-#[cfg(any(feature = "ecdsa", feature = "p256-kx"))]
+#[cfg(any(feature = "ecdsa-certs", feature = "p256-group"))]
 macro_rules! p256_ecdh_row {
     ($name:ident, $t:ty) => {
         #[test]
@@ -215,11 +215,11 @@ macro_rules! p256_ecdh_row {
     };
 }
 
-#[cfg(any(feature = "ecdsa", feature = "p256-kx"))]
+#[cfg(any(feature = "ecdsa-certs", feature = "p256-group"))]
 p256_ecdh_row!(p256_ecdh_fixeduint, crate::bigint::EcdsaP256CtBn);
-#[cfg(any(feature = "ecdsa", feature = "p256-kx"))]
+#[cfg(any(feature = "ecdsa-certs", feature = "p256-group"))]
 p256_ecdh_row!(p256_ecdh_bnum, bnum_patched::types::U256);
-#[cfg(any(feature = "ecdsa", feature = "p256-kx"))]
+#[cfg(any(feature = "ecdsa-certs", feature = "p256-group"))]
 p256_ecdh_row!(
     p256_ecdh_crypto_bigint,
     crypto_bigint_patched::Ct<crypto_bigint_patched::U256>

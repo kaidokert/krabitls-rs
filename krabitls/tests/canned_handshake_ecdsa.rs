@@ -12,16 +12,25 @@
     feature = "ecdsa",
     feature = "x25519-kx",
     not(feature = "chacha20"),
-    not(feature = "rsa"),
+    not(feature = "rsa-certs"),
     not(feature = "mldsa"),
     not(feature = "mlkem")
 ))]
 
+#[path = "common/board.rs"]
+mod board;
 mod common;
 
+use board::{Board, Lent};
 use common::parse_hex;
-use krabitls::client::{ClientParams, DefaultScratch, DefaultStream, RuntimeSuitePolicy};
-use krabitls_fixtures::{CannedTransport, SeededRng};
+use krabitls::backends::{CryptoHalEcdsaP256, DerCert, RustCrypto};
+use krabitls::client::error::FlightError;
+use krabitls::client::{
+    CertView, ClientConfig, ClientParams, ConfigSuitePolicy, ConnectError, ConnectionError,
+    DefaultScratch, DefaultStream, HandshakeError, Machine, RuntimeSuitePolicy, SafeStrategy,
+    TlsStream, TrustRootDecision, VerifiesOn, VerifyStrategy,
+};
+use krabitls_fixtures::{CannedError, CannedTransport, SeededRng};
 
 const CLIENT_HELLO_HEX: &str = include_str!("../../testdata/packets_ecdsa/001_c2s_ClientHello.hex");
 const SERVER_HELLO_HEX: &str = include_str!("../../testdata/packets_ecdsa/002_s2c_ServerHello.hex");
@@ -110,4 +119,144 @@ fn facade_round_trips_first_ecdsa_app_record_pair() {
         expected_tx.as_slice(),
         "facade-encrypted ECDSA app record must byte-match the captured 005",
     );
+}
+
+struct VerifyingOnBoard<'a>(Lent<'a>);
+
+impl<'a> ClientConfig for VerifyingOnBoard<'a> {
+    type Machine = &'a mut Board;
+    type CertParser = DerCert;
+    type Verifiers = CryptoHalEcdsaP256;
+    type Kx = RustCrypto;
+
+    const SUITES: ConfigSuitePolicy = ConfigSuitePolicy::AesOnly;
+}
+
+/// The handshake with the server's P-256 signatures verified on `board`.
+fn verified_on(board: &mut Board) -> Result<Vec<u8>, ConnectError<CannedError>> {
+    let params =
+        ClientParams::self_signed("tls-fixture.local").suite_policy(RuntimeSuitePolicy::Default);
+    connect_on(board, &params)
+}
+
+fn connect_on<V: VerifyStrategy<CryptoHalEcdsaP256>>(
+    board: &mut Board,
+    params: &ClientParams<'_, V>,
+) -> Result<Vec<u8>, ConnectError<CannedError>> {
+    let mut server_stream = parse_hex(SERVER_HELLO_HEX);
+    server_stream.extend_from_slice(&parse_hex(SERVER_FLIGHT_HEX));
+    let mut scratch = DefaultScratch::new();
+    let mut rng = SeededRng::new(0);
+
+    TlsStream::<_, VerifyingOnBoard, V, 16384, 16645, 4096, 8>::connect_on(
+        board,
+        params,
+        &mut scratch,
+        CannedTransport::<1024>::new(&server_stream),
+        &mut rng,
+    )
+    .map(|tls| tls.transport().captured_tx().to_vec())
+}
+
+/// The signed message is hashed while the transcript hash is open.
+fn board_with_two_hash_states() -> Board {
+    Board {
+        extra_hash_states: 1,
+        ..Board::default()
+    }
+}
+
+#[test]
+fn p256_is_verified_on_the_lent_board() {
+    let mut board = board_with_two_hash_states();
+    let sent = verified_on(&mut board).expect("the handshake completes");
+    let mut expected_tx = parse_hex(CLIENT_HELLO_HEX);
+    expected_tx.extend_from_slice(&parse_hex(CLIENT_FINISHED_HEX));
+    assert_eq!(sent, expected_tx);
+    // The certificate's own signature and the CertificateVerify, and a hash
+    // of the signed message for each beside the transcript.
+    assert_eq!(board.verifications, 2);
+    assert_eq!((board.opened, board.released), (3, 3));
+}
+
+#[test]
+fn a_failing_p256_verification_is_a_machine_failure() {
+    let mut board = Board {
+        fail_verification_at: 1,
+        ..board_with_two_hash_states()
+    };
+    assert!(matches!(
+        verified_on(&mut board),
+        Err(ConnectError::Handshake(HandshakeError::StrategyRejected))
+    ));
+    assert_eq!(board.opened, board.released);
+    assert_eq!(board.keys_imported, board.keys_destroyed);
+
+    let mut board = Board {
+        fail_verification_at: 2,
+        ..board_with_two_hash_states()
+    };
+    assert!(matches!(
+        verified_on(&mut board),
+        Err(ConnectError::Handshake(HandshakeError::Connection(
+            ConnectionError::Flight(FlightError::CertVerifyMachine)
+        )))
+    ));
+    assert_eq!(board.opened, board.released);
+    assert_eq!(board.keys_imported, board.keys_destroyed);
+}
+
+#[test]
+fn p256_on_a_board_with_one_hash_state_fails_and_leaves_nothing_open() {
+    let mut board = Board::default();
+    assert!(matches!(
+        verified_on(&mut board),
+        Err(ConnectError::Handshake(HandshakeError::StrategyRejected))
+    ));
+    assert_eq!(board.opened, board.released);
+    assert_eq!(board.keys_imported, board.keys_destroyed);
+}
+
+/// Trusts whatever leaf it is shown, as a pin does, so no signature is
+/// checked before the CertificateVerify.
+struct AnyLeaf;
+
+impl TrustRootDecision<CryptoHalEcdsaP256> for AnyLeaf {
+    type Error = core::convert::Infallible;
+
+    fn anchors_at_leaf(&self) -> bool {
+        true
+    }
+
+    fn accept_chain<'src, H>(&self, _: &mut H, _: &[CertView<'src>]) -> Result<(), Self::Error>
+    where
+        H: Machine,
+        CryptoHalEcdsaP256: VerifiesOn<H>,
+    {
+        Ok(())
+    }
+}
+
+#[test]
+fn one_hash_state_short_in_certificate_verify_is_a_machine_failure() {
+    let params = ClientParams::with_strategy(
+        "tls-fixture.local",
+        SafeStrategy::<_, DerCert>::new(AnyLeaf),
+    )
+    .suite_policy(RuntimeSuitePolicy::Default);
+
+    let mut board = Board::default();
+    assert!(matches!(
+        connect_on(&mut board, &params),
+        Err(ConnectError::Handshake(HandshakeError::Connection(
+            ConnectionError::Flight(FlightError::CertVerifyMachine)
+        )))
+    ));
+    assert_eq!(board.verifications, 0);
+    assert_eq!(board.opened, board.released);
+    assert_eq!(board.keys_imported, board.keys_destroyed);
+
+    let mut board = board_with_two_hash_states();
+    connect_on(&mut board, &params).expect("the handshake completes");
+    assert_eq!(board.verifications, 1);
 }

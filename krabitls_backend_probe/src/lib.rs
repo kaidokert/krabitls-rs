@@ -7,114 +7,135 @@
 #![forbid(unsafe_code)]
 
 use aead::array::Array;
-use aead::consts::{U12, U16};
-use aead::inout::InOutBuf;
-use aead::{AeadCore, AeadInOut, Key, KeyInit, KeySizeUser, Nonce, Tag, TagPosition};
+use aead::{AeadInOut, KeyInit};
 use rand_core::TryCryptoRng;
 use sha2::Sha256;
-use zeroize::Zeroizing;
 
 // The backend-author surface, entirely through the public facade.
-use krabitls::backends::{DerCert, RustCrypto};
+use krabitls::backends::{DerCert, RustCrypto, SoftAead};
 use krabitls::client::{
-    AeadBackend, Aes128GcmSha256, ClientAuth, ClientAuthError, ClientConfig, ClientShareBuf,
-    ClientSignature, ConfigSuitePolicy, HkdfBackendError, HkdfExpandError, HkdfSha256, KxBackend,
-    KxGroup, Sha256 as Sha256Backend, SharedSecretBuf, X25519Group,
+    ClientAuth, ClientAuthError, ClientConfig, ClientShareBuf, ClientSignature, ConfigSuitePolicy,
+    KxBackend, KxError, KxGroup, SharedSecretBuf, X25519Group,
 };
+use krabitls::krabi_crypto_hal::{
+    self as hal, Aead, AeadError, AeadImportKey, AeadParams, ErrorKind, ErrorType, Hash,
+    HashParams, HashSnapshot, Key, State, alg,
+};
+use zeroize::{Zeroize, Zeroizing};
 
 // The types are `pub` so the impls (the actual export test) are reachable and
 // never flagged dead under `-D warnings`. Compiling the impl blocks is what
 // proves every named public type resolves.
 
-/// A hardware AEAD stands in here as a delegating wrapper: the point is that an
-/// externally-defined `aead 0.6` cipher substitutes into the suite marker, not
-/// the cryptography.
-pub struct ProbeAes(aes_gcm::Aes128Gcm);
+/// A custom machine for the transcript hash, the key schedule and the
+/// record AEAD — the shape a hardware SHA-256 and AES-GCM slot into.
+pub struct ProbeMachine;
 
-impl KeySizeUser for ProbeAes {
-    type KeySize = U16;
+impl ErrorType for ProbeMachine {
+    type Error = ErrorKind;
 }
-impl KeyInit for ProbeAes {
-    fn new(key: &Key<Self>) -> Self {
-        Self(aes_gcm::Aes128Gcm::new(&Array::from(<[u8; 16]>::from(
-            *key,
-        ))))
+
+impl HashParams<alg::Sha256> for ProbeMachine {
+    type State = Sha256;
+}
+
+impl Hash<alg::Sha256> for ProbeMachine {
+    fn init(&mut self) -> Result<State<alg::Sha256, Sha256>, ErrorKind> {
+        Ok(State::new(<Sha256 as sha2::Digest>::new()))
     }
-}
-impl AeadCore for ProbeAes {
-    type NonceSize = U12;
-    type TagSize = U16;
-    const TAG_POSITION: TagPosition = TagPosition::Postfix;
-}
-impl AeadInOut for ProbeAes {
-    fn encrypt_inout_detached(
-        &self,
-        nonce: &Nonce<Self>,
-        associated_data: &[u8],
-        buffer: InOutBuf<'_, '_, u8>,
-    ) -> Result<Tag<Self>, aead::Error> {
-        self.0.encrypt_inout_detached(
-            &Nonce::<aes_gcm::Aes128Gcm>::from(<[u8; 12]>::from(*nonce)),
-            associated_data,
-            buffer,
-        )
+
+    fn update(
+        &mut self,
+        state: &mut State<alg::Sha256, Sha256>,
+        data: &[u8],
+    ) -> Result<(), ErrorKind> {
+        sha2::Digest::update(state.as_inner_mut(), data);
+        Ok(())
     }
-    fn decrypt_inout_detached(
-        &self,
-        nonce: &Nonce<Self>,
-        associated_data: &[u8],
-        buffer: InOutBuf<'_, '_, u8>,
-        tag: &Tag<Self>,
-    ) -> Result<(), aead::Error> {
-        self.0.decrypt_inout_detached(
-            &Nonce::<aes_gcm::Aes128Gcm>::from(<[u8; 12]>::from(*nonce)),
-            associated_data,
-            buffer,
-            tag,
-        )
+
+    fn finalize(
+        &mut self,
+        state: State<alg::Sha256, Sha256>,
+        out: &mut [u8; 32],
+    ) -> Result<(), ErrorKind> {
+        *out = sha2::Digest::finalize(state.into_inner()).into();
+        Ok(())
     }
 }
 
-/// Substitute the hardware cipher into the AES suite (this build is AES-only, so
-/// the trait has no `ChaCha` associated type).
-pub struct ProbeAead;
-impl AeadBackend for ProbeAead {
-    type Aes = Aes128GcmSha256<ProbeAes>;
-}
-
-/// A custom HKDF/transcript backend — the shape a hardware SHA-256 slots into.
-pub struct ProbeHkdf;
-
-#[derive(Clone)]
-pub struct ProbeSha256(Sha256);
-
-impl Sha256Backend for ProbeSha256 {
-    fn update(&mut self, data: &[u8]) {
-        sha2::Digest::update(&mut self.0, data);
-    }
-
-    fn snapshot(&self) -> Result<[u8; 32], HkdfBackendError> {
-        Ok(sha2::Digest::finalize(self.0.clone()).into())
+impl HashSnapshot<alg::Sha256> for ProbeMachine {
+    fn snapshot(
+        &mut self,
+        state: &State<alg::Sha256, Sha256>,
+        out: &mut [u8; 32],
+    ) -> Result<(), ErrorKind> {
+        *out = sha2::Digest::finalize(state.as_inner().clone()).into();
+        Ok(())
     }
 }
 
-impl HkdfSha256 for ProbeHkdf {
-    type Hasher = ProbeSha256;
-    fn hasher() -> Self::Hasher {
-        ProbeSha256(<Sha256 as sha2::Digest>::new())
+impl AeadParams<alg::Aes128Gcm> for ProbeMachine {
+    type Key = Zeroizing<[u8; 16]>;
+}
+
+impl AeadImportKey<alg::Aes128Gcm> for ProbeMachine {
+    fn import_key(&mut self, raw: &[u8; 16]) -> Result<Key<alg::Aes128Gcm, Self::Key>, ErrorKind> {
+        Ok(Key::new(Zeroizing::new(*raw)))
     }
-    fn extract(salt: &[u8], ikm: &[u8]) -> Result<Zeroizing<[u8; 32]>, HkdfBackendError> {
+}
+
+impl Aead<alg::Aes128Gcm> for ProbeMachine {
+    fn seal(
+        &mut self,
+        key: &Key<alg::Aes128Gcm, Self::Key>,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &mut [u8; 16],
+    ) -> Result<(), ErrorKind> {
+        *tag = aes_gcm::Aes128Gcm::new((&**key.as_inner()).into())
+            .encrypt_inout_detached(&Array::from(*nonce), aad, buf.into())
+            .map_err(|_| ErrorKind::Length)?
+            .into();
+        Ok(())
+    }
+
+    fn open(
+        &mut self,
+        key: &Key<alg::Aes128Gcm, Self::Key>,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<(), AeadError> {
+        aes_gcm::Aes128Gcm::new((&**key.as_inner()).into())
+            .decrypt_inout_detached(
+                &Array::from(*nonce),
+                aad,
+                (&mut *buf).into(),
+                &Array::from(*tag),
+            )
+            .map_err(|_| {
+                buf.zeroize();
+                AeadError
+            })
+    }
+}
+
+impl hal::Hkdf<alg::Sha256> for ProbeMachine {
+    fn extract(&mut self, salt: &[u8], ikm: &[u8], prk: &mut [u8; 32]) -> Result<(), ErrorKind> {
         // HMAC pads a short/empty key to the block with zeros, so an empty salt
         // already matches RFC 5869's zero-salt default.
-        let (prk, _) = hkdf::Hkdf::<Sha256>::extract(Some(salt), ikm);
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&prk);
-        Ok(Zeroizing::new(out))
+        let (extracted, _) = hkdf::Hkdf::<Sha256>::extract(Some(salt), ikm);
+        prk.copy_from_slice(&extracted);
+        Ok(())
     }
-    fn expand(prk: &[u8; 32], info: &[u8], out: &mut [u8]) -> Result<(), HkdfExpandError> {
-        let hk = hkdf::Hkdf::<Sha256>::from_prk(prk).map_err(|_| HkdfExpandError::InvalidPrk)?;
-        hk.expand(info, out)
-            .map_err(|_| HkdfExpandError::OutputTooLong)
+
+    fn expand(&mut self, prk: &[u8; 32], info: &[u8], out: &mut [u8]) -> Result<(), ErrorKind> {
+        hkdf::Hkdf::<Sha256>::from_prk(prk)
+            .map_err(|_| ErrorKind::InvalidInput)?
+            .expand(info, out)
+            .map_err(|_| ErrorKind::Length)
     }
 }
 
@@ -123,17 +144,22 @@ impl HkdfSha256 for ProbeHkdf {
 pub struct ProbeSigner {
     cert: [u8; 4],
 }
-impl<R: TryCryptoRng + ?Sized> ClientAuth<R> for ProbeSigner {
+impl<R: TryCryptoRng + ?Sized, H: ?Sized> ClientAuth<R, H> for ProbeSigner {
     fn cert_der(&self) -> &[u8] {
         &self.cert
     }
     fn scheme(&self) -> u16 {
         0x0807 // ed25519
     }
-    fn sign(&self, _content: &[u8], _rng: &mut R) -> Result<ClientSignature, ClientAuthError> {
+    fn sign(
+        &self,
+        _machine: &mut H,
+        _content: &[u8],
+        _rng: &mut R,
+    ) -> Result<ClientSignature, ClientAuthError> {
         let mut sig = ClientSignature::new();
         sig.extend_from_slice(&[0u8; 64])
-            .map_err(|_| ClientAuthError)?;
+            .map_err(|_| ClientAuthError::Signer)?;
         Ok(sig)
     }
 }
@@ -143,40 +169,106 @@ impl<R: TryCryptoRng + ?Sized> ClientAuth<R> for ProbeSigner {
 /// bundled [`X25519Group`] (the probe build advertises X25519 only), naming the
 /// public [`ClientShareBuf`] / [`SharedSecretBuf`] holders in the process.
 pub struct ProbeX25519;
-impl KxGroup for ProbeX25519 {
-    const NAMED_GROUP: u16 = <X25519Group as KxGroup>::NAMED_GROUP;
-    const CLIENT_SHARE_LEN: usize = <X25519Group as KxGroup>::CLIENT_SHARE_LEN;
-    const SHARED_SECRET_LEN: usize = <X25519Group as KxGroup>::SHARED_SECRET_LEN;
-    type Secret = <X25519Group as KxGroup>::Secret;
-    type Error = <X25519Group as KxGroup>::Error;
+impl<H: ?Sized> KxGroup<H> for ProbeX25519 {
+    const NAMED_GROUP: u16 = <X25519Group as KxGroup<H>>::NAMED_GROUP;
+    const CLIENT_SHARE_LEN: usize = <X25519Group as KxGroup<H>>::CLIENT_SHARE_LEN;
+    const SHARED_SECRET_LEN: usize = <X25519Group as KxGroup<H>>::SHARED_SECRET_LEN;
+    type Secret = <X25519Group as KxGroup<H>>::Secret;
 
     fn generate<R: TryCryptoRng + ?Sized>(
+        machine: &mut H,
         rng: &mut R,
-    ) -> Result<(Self::Secret, ClientShareBuf), Self::Error> {
-        <X25519Group as KxGroup>::generate(rng)
+    ) -> Result<(Self::Secret, ClientShareBuf), KxError> {
+        <X25519Group as KxGroup<H>>::generate(machine, rng)
     }
 
-    fn derive(secret: Self::Secret, server_share: &[u8]) -> Result<SharedSecretBuf, Self::Error> {
-        <X25519Group as KxGroup>::derive(secret, server_share)
+    fn derive(
+        machine: &mut H,
+        secret: Self::Secret,
+        server_share: &[u8],
+    ) -> Result<SharedSecretBuf, KxError> {
+        <X25519Group as KxGroup<H>>::derive(machine, secret, server_share)
     }
 }
 
 /// A custom [`KxBackend`] aggregating the probe's group. The probe build enables
 /// only `x25519-kx`, so X25519 is the sole named group.
 pub struct ProbeKx;
-impl KxBackend for ProbeKx {
+impl<H: ?Sized> KxBackend<H> for ProbeKx {
     type X25519 = ProbeX25519;
 }
 
 /// The whole reason for the crate: a downstream `ClientConfig` mixing a custom
-/// AEAD + custom HKDF + custom key exchange with the bundled verifier/parser
+/// machine + custom key exchange with the bundled verifier/parser
 /// defaults. Compiling this impl forces every named public type to resolve.
 pub struct ProbeConfig;
 impl ClientConfig for ProbeConfig {
-    type Hkdf = ProbeHkdf;
+    type Machine = ProbeMachine;
     type CertParser = DerCert;
     type Verifiers = RustCrypto;
-    type Aead = ProbeAead;
+    type Kx = ProbeKx;
+    const SUITES: ConfigSuitePolicy = ConfigSuitePolicy::AesOnly;
+}
+
+/// A machine with the hash and HKDF and no AEAD of its own takes the record
+/// AEADs from `SoftAead`.
+pub struct HashOnlyMachine;
+
+impl ErrorType for HashOnlyMachine {
+    type Error = ErrorKind;
+}
+
+impl HashParams<alg::Sha256> for HashOnlyMachine {
+    type State = <ProbeMachine as HashParams<alg::Sha256>>::State;
+}
+
+impl Hash<alg::Sha256> for HashOnlyMachine {
+    fn init(&mut self) -> Result<State<alg::Sha256, Self::State>, ErrorKind> {
+        ProbeMachine.init()
+    }
+
+    fn update(
+        &mut self,
+        state: &mut State<alg::Sha256, Self::State>,
+        data: &[u8],
+    ) -> Result<(), ErrorKind> {
+        ProbeMachine.update(state, data)
+    }
+
+    fn finalize(
+        &mut self,
+        state: State<alg::Sha256, Self::State>,
+        out: &mut [u8; 32],
+    ) -> Result<(), ErrorKind> {
+        ProbeMachine.finalize(state, out)
+    }
+}
+
+impl HashSnapshot<alg::Sha256> for HashOnlyMachine {
+    fn snapshot(
+        &mut self,
+        state: &State<alg::Sha256, Self::State>,
+        out: &mut [u8; 32],
+    ) -> Result<(), ErrorKind> {
+        ProbeMachine.snapshot(state, out)
+    }
+}
+
+impl hal::Hkdf<alg::Sha256> for HashOnlyMachine {
+    fn extract(&mut self, salt: &[u8], ikm: &[u8], prk: &mut [u8; 32]) -> Result<(), ErrorKind> {
+        ProbeMachine.extract(salt, ikm, prk)
+    }
+
+    fn expand(&mut self, prk: &[u8; 32], info: &[u8], out: &mut [u8]) -> Result<(), ErrorKind> {
+        ProbeMachine.expand(prk, info, out)
+    }
+}
+
+pub struct HashOnlyConfig;
+impl ClientConfig for HashOnlyConfig {
+    type Machine = SoftAead<HashOnlyMachine>;
+    type CertParser = DerCert;
+    type Verifiers = RustCrypto;
     type Kx = ProbeKx;
     const SUITES: ConfigSuitePolicy = ConfigSuitePolicy::AesOnly;
 }
@@ -188,7 +280,9 @@ impl ClientConfig for ProbeConfig {
 /// after that build still validates.
 pub mod clock_surface {
     use krabitls::backends::RustCrypto;
-    use krabitls::client::{CertView, Clock, TrustRootDecision, Validity, ValidityRejected};
+    use krabitls::client::{
+        CertView, Clock, Machine, TrustRootDecision, Validity, ValidityRejected, VerifiesOn,
+    };
 
     /// `notAfter`-only validity policy for a clockless device.
     pub struct ExpiryFloor {
@@ -224,7 +318,15 @@ pub mod clock_surface {
     impl TrustRootDecision<RustCrypto> for AnyEd25519 {
         type Error = Rejected;
 
-        fn accept_chain<'src>(&self, chain: &[CertView<'src>]) -> Result<(), Self::Error> {
+        fn accept_chain<'src, H>(
+            &self,
+            _machine: &mut H,
+            chain: &[CertView<'src>],
+        ) -> Result<(), Self::Error>
+        where
+            H: Machine,
+            RustCrypto: VerifiesOn<H>,
+        {
             match chain.last().ok_or(Rejected)? {
                 CertView::Ed25519 { .. } => Ok(()),
                 _ => Err(Rejected),

@@ -186,7 +186,7 @@ where
     S: TcpClientStack,
     R: rand_core::TryCryptoRng,
     V: VerifyStrategy<<DefaultConfig as ClientConfig>::Verifiers>,
-    A: ClientAuthSign<R>,
+    A: ClientAuthSign<R, <DefaultConfig as ClientConfig>::Machine>,
 {
     let transport = PollNal::new(NalTransport::open(stack, remote).map_err(ConnectError::Io)?);
     NalStream::<S, V>::connect(params, scratch, transport, rng)

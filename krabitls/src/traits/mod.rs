@@ -6,8 +6,8 @@
 //! corresponding generic parameter to [`crate::verify_server_flight`],
 //! [`crate::write_client_hello`], etc.
 //!
-//! - [`HkdfSha256`] — HKDF over SHA-256 and the
-//!   matching incremental hasher (default: [`crate::RustCrypto`]).
+//! - [`Machine`] — the `krabi-crypto-hal` machine for the transcript hash,
+//!   the key schedule and the record AEAD (default: [`crate::RustCrypto`]).
 //! - [`CertParser`] — X.509 DER parser (default: [`crate::DerCert`]).
 //! - [`SigVerifierProvider`] — builds per-key verifiers for one algorithm
 //!   ([`SigAlgo`]); [`VerifierBackend`] aggregates all algorithms behind one
@@ -24,7 +24,7 @@ pub mod time;
 pub mod verify_provider;
 pub mod verify_strategy;
 
-pub use aead::{AeadBackend, AeadError};
+pub use aead::AeadError;
 pub use cert::{CertParseError, CertParser, CertView};
 pub use client_auth::{ClientAuth, ClientAuthError};
 // Used internally by der_cert.rs (the cert-parser backend); nothing
@@ -34,14 +34,14 @@ pub use client_auth::{ClientAuth, ClientAuthError};
 // cert types — `#[allow(unused_imports)]` suppresses the lint that
 // fires because no in-crate code resolves through `traits::`.
 #[allow(unused_imports)]
-#[cfg(feature = "rsa")]
+#[cfg(feature = "rsa-certs")]
 pub use cert::RsaCertSigAlg;
-pub use hkdf::{HkdfBackendError, HkdfExpandError, HkdfSha256, Sha256};
-pub use kx::{KxBackend, KxGroup};
+pub use hkdf::{AesGcmMachine, ChaChaMachine, HkdfBackendError, HkdfExpandError, Machine};
+pub use kx::{KxBackend, KxError, KxGroup};
 pub use time::TimeSource;
 pub use verify_provider::{
-    Ed25519, SigAlgo, SigVerifierProvider, Unsupported, VerifierBackend, VerifyProviderError,
-    WithoutEd25519,
+    Ed25519, SigAlgo, SigVerifierProvider, Unsupported, VerifierBackend, VerifiesOn, VerifyError,
+    VerifyOn, VerifyProviderError, WithoutEd25519,
 };
 // The per-algorithm markers are part of the public custom-backend surface but
 // in-crate code reaches them via `verify_provider::` directly, so silence the
@@ -50,9 +50,9 @@ pub use verify_provider::{
 #[cfg(feature = "mldsa")]
 pub use verify_provider::MlDsa;
 #[allow(unused_imports)]
-#[cfg(feature = "rsa")]
+#[cfg(feature = "rsa-certs")]
 pub use verify_provider::Rsa;
 #[allow(unused_imports)]
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "ecdsa-certs")]
 pub use verify_provider::{EcdsaP256, EcdsaP384, WithoutP384};
 pub use verify_strategy::ServerPubkey;

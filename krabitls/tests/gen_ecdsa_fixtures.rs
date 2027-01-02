@@ -41,7 +41,7 @@
     feature = "cipher-aes",
     feature = "ecdsa",
     not(feature = "chacha20"),
-    not(feature = "rsa"),
+    not(feature = "rsa-certs"),
     not(feature = "mldsa"),
     not(feature = "mlkem")
 ))]

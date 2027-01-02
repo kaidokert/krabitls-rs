@@ -24,3 +24,37 @@ pub const CLIENT_D_HEX: &str = "14f43731db941c019372a657beaae8da3cae6e0903fd72c2
      f2b36cd39a0a93234d2da7313c9191a307c80bd271f0ff74be8a4665149eb791";
 
 pub const CLIENT_E: u32 = 65537;
+
+/// The same key in CRT form, for the signers that take it.
+#[allow(dead_code, reason = "the capture harnesses sign with `d`")]
+pub mod crt {
+    /// Big-endian first prime, the larger.
+    pub const CLIENT_P_HEX: &str = "dfad14f9fd983b099a9b16213708963e8a95b6d77344025e16ca9d270863b5a8\
+         84931317e4764098570bde49de8de49ff9fb7fcc0ae0c863c853c4b7ee20284c\
+         74d1cc2a58656e68051b12893d068aa717f0fad5498b7114df1d73947975deae\
+         2118a994f996207ced2161f80e1dbf81df180b5500a6d288081384515ba964fd";
+
+    /// Big-endian second prime.
+    pub const CLIENT_Q_HEX: &str = "ba0e7b044b30d3215bb4b50d14bc8f1c7d9bf44cd197031b54d99801ed52502a\
+         3a283e4ae68d2d0a0ecc7befae4d7bbd9ba034b0e742ac42fae25e9ae7dac3be\
+         580c72066b19281ae6714287d73fee273956202121bf76b3865046658f8a8208\
+         2c864ecf5a54bb869477be4a5aecedbca702bcb96a72959cf36d5ff0606d65c9";
+
+    /// Big-endian `d mod (p - 1)`.
+    pub const CLIENT_DP_HEX: &str = "77797e20e2223436b70c6bcfa613c21cf9ed6a52bed0eeeacf05bed7a09591ec\
+         c793bfb91d6144b39a9b4e4aeac3a40107881d0522325b176163cd49e9b9e78c\
+         9f4188ea7d7900763373f87cb1ca12b99a0230194945604ba3b999890f2fb498\
+         1239982b68fd95b0e500d5d1a7c8a00880dfd8fdb871633722093abe3255d309";
+
+    /// Big-endian `d mod (q - 1)`.
+    pub const CLIENT_DQ_HEX: &str = "3ba6f0e20b8977e7b6135608ffa104f149847aeb3637889376bcdcf3a13746e4\
+         8308ec0fefa34bd171b535f73e973119359043d48410e85201461ab6e7a74822\
+         faefe28f143f58906759e0ced4c07686b4e75c1dc34833b29359a17866712e07\
+         98dee6ddac44866b3ba6b8a7f6470861f7d9f4d02dc4d71b1f20ee258f8503a1";
+
+    /// Big-endian `q⁻¹ mod p`.
+    pub const CLIENT_QINV_HEX: &str = "afe2786d26867acd407c975ef2015f80a9a7156107043288e4fd3b1efe50200e\
+         f78ef7693a329359a9cfea5833cdc72d63e15f7d87ced5600fa2e40e61479ab6\
+         8fd9680498a117a5e407fc996fbefa97916ac6ed5829eaa675f90365a04227f0\
+         3c8a94a23cae575df5400a048eb692a31be93f534ba2e425ee4c51efeac717d8";
+}

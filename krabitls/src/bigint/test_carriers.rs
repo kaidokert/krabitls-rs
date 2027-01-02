@@ -26,20 +26,35 @@ mod carrier {
     pub(crate) type Curve25519VerifyBn = cb::U512;
     pub(crate) type Curve25519CtBn = cb::Ct<cb::U512>;
 
-    #[cfg(feature = "rsa-1024")]
+    #[cfg(all(feature = "rsa", feature = "rsa-1024"))]
     pub(crate) type RsaU1024 = cb::U1024;
     #[cfg(feature = "rsa")]
     pub(crate) type RsaU2048 = cb::U2048;
-    #[cfg(feature = "rsa-3072")]
+    #[cfg(all(feature = "rsa", feature = "rsa-3072"))]
     pub(crate) type RsaU3072 = cb::U3072;
-    #[cfg(feature = "rsa-4096")]
+    #[cfg(all(feature = "rsa", feature = "rsa-4096"))]
     pub(crate) type RsaU4096 = cb::U4096;
-    #[cfg(feature = "rsa-4096")]
+    #[cfg(all(feature = "rsa", feature = "rsa-4096"))]
     pub(crate) type RsaSignBn = cb::Ct<cb::U4096>;
-    #[cfg(all(feature = "rsa-3072", not(feature = "rsa-4096")))]
+    #[cfg(all(
+        all(feature = "rsa", feature = "rsa-3072"),
+        not(all(feature = "rsa", feature = "rsa-4096"))
+    ))]
     pub(crate) type RsaSignBn = cb::Ct<cb::U3072>;
-    #[cfg(all(feature = "rsa", not(any(feature = "rsa-3072", feature = "rsa-4096"))))]
+    #[cfg(all(
+        feature = "rsa",
+        not(any(
+            all(feature = "rsa", feature = "rsa-3072"),
+            all(feature = "rsa", feature = "rsa-4096")
+        ))
+    ))]
     pub(crate) type RsaSignBn = cb::Ct<cb::U2048>;
+    #[cfg(all(feature = "rsa", feature = "rsa-4096"))]
+    pub(crate) type RsaCrtBn = cb::Ct<cb::U2048>;
+    #[cfg(all(feature = "rsa", feature = "rsa-3072", not(feature = "rsa-4096")))]
+    pub(crate) type RsaCrtBn = cb::Ct<cb::U1536>;
+    #[cfg(all(feature = "rsa", not(any(feature = "rsa-3072", feature = "rsa-4096"))))]
+    pub(crate) type RsaCrtBn = cb::Ct<cb::U1024>;
 
     #[cfg(feature = "ecdsa")]
     pub(crate) type EcdsaP256Bn = cb::U256;
@@ -54,7 +69,10 @@ mod carrier {
 // bnum ships only power-of-two widths, so P-384 and RSA-3072 (no bnum type) are
 // steered to crypto-bigint; carrier-bnum covers curve + Ed25519 + RSA {1024,
 // 2048, 4096}.
-#[cfg(all(feature = "carrier-bnum", any(feature = "ecdsa", feature = "rsa-3072")))]
+#[cfg(all(
+    feature = "carrier-bnum",
+    any(feature = "ecdsa", all(feature = "rsa", feature = "rsa-3072"))
+))]
 compile_error!(
     "carrier-bnum has no bnum width for P-384 / RSA-3072; use carrier-crypto-bigint for those"
 );
@@ -67,16 +85,20 @@ mod carrier {
     pub(crate) type Curve25519VerifyBn = bt::U512;
     pub(crate) type Curve25519CtBn = Ct<bt::U512>;
 
-    #[cfg(feature = "rsa-1024")]
+    #[cfg(all(feature = "rsa", feature = "rsa-1024"))]
     pub(crate) type RsaU1024 = bt::U1024;
     #[cfg(feature = "rsa")]
     pub(crate) type RsaU2048 = bt::U2048;
-    #[cfg(feature = "rsa-4096")]
+    #[cfg(all(feature = "rsa", feature = "rsa-4096"))]
     pub(crate) type RsaU4096 = bt::U4096;
-    #[cfg(feature = "rsa-4096")]
+    #[cfg(all(feature = "rsa", feature = "rsa-4096"))]
     pub(crate) type RsaSignBn = Ct<bt::U4096>;
-    #[cfg(all(feature = "rsa", not(feature = "rsa-4096")))]
+    #[cfg(all(feature = "rsa", not(all(feature = "rsa", feature = "rsa-4096"))))]
     pub(crate) type RsaSignBn = Ct<bt::U2048>;
+    #[cfg(all(feature = "rsa", feature = "rsa-4096"))]
+    pub(crate) type RsaCrtBn = Ct<bt::U2048>;
+    #[cfg(all(feature = "rsa", not(feature = "rsa-4096")))]
+    pub(crate) type RsaCrtBn = Ct<bt::U1024>;
 }
 
 pub(crate) use carrier::*;

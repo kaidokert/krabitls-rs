@@ -1,9 +1,9 @@
 #[cfg(any(
     all(
-        not(feature = "rsa"),
+        not(feature = "rsa-certs"),
         not(feature = "chacha20"),
         not(feature = "mldsa"),
-        not(feature = "ecdsa"),
+        not(feature = "ecdsa-certs"),
         not(feature = "mlkem")
     ),
     all(feature = "cipher-aes", feature = "chacha20", not(feature = "mlkem"))
@@ -11,10 +11,10 @@
 use super::*;
 #[cfg(any(
     all(
-        not(feature = "rsa"),
+        not(feature = "rsa-certs"),
         not(feature = "chacha20"),
         not(feature = "mldsa"),
-        not(feature = "ecdsa"),
+        not(feature = "ecdsa-certs"),
         not(feature = "mlkem")
     ),
     all(feature = "cipher-aes", feature = "chacha20", not(feature = "mlkem"))
@@ -24,10 +24,10 @@ use crate::backends::RustCrypto;
 // Seed-0 fixtures duplicated from `lib.rs` — keep in sync.
 #[cfg(any(
     all(
-        not(feature = "rsa"),
+        not(feature = "rsa-certs"),
         not(feature = "chacha20"),
         not(feature = "mldsa"),
-        not(feature = "ecdsa"),
+        not(feature = "ecdsa-certs"),
         not(feature = "mlkem")
     ),
     all(feature = "cipher-aes", feature = "chacha20", not(feature = "mlkem"))
@@ -38,10 +38,10 @@ const FIXTURE_RANDOM: [u8; 32] = [
 ];
 #[cfg(any(
     all(
-        not(feature = "rsa"),
+        not(feature = "rsa-certs"),
         not(feature = "chacha20"),
         not(feature = "mldsa"),
-        not(feature = "ecdsa"),
+        not(feature = "ecdsa-certs"),
         not(feature = "mlkem")
     ),
     all(feature = "cipher-aes", feature = "chacha20", not(feature = "mlkem"))
@@ -52,10 +52,10 @@ const FIXTURE_X25519_PUB: [u8; 32] = [
 ];
 #[cfg(any(
     all(
-        not(feature = "rsa"),
+        not(feature = "rsa-certs"),
         not(feature = "chacha20"),
         not(feature = "mldsa"),
-        not(feature = "ecdsa"),
+        not(feature = "ecdsa-certs"),
         not(feature = "mlkem")
     ),
     all(feature = "cipher-aes", feature = "chacha20", not(feature = "mlkem"))
@@ -76,17 +76,19 @@ fn write_client_hello_with_aes_only_narrows_cipher_suites() {
             .unwrap()
     };
     let conn_default: TlsConnection<Init, RustCrypto> =
-        TlsConnection::new(FIXTURE_RANDOM, x25519());
+        TlsConnection::new(&mut RustCrypto, FIXTURE_RANDOM, KeyShares::new(x25519())).unwrap();
     let mut out_default = [0u8; 256];
     let (written_default, _) = conn_default
         .write_client_hello_to_slice_with(
+            &mut RustCrypto,
             &mut out_default[..],
             &FIXTURE_X25519_PUB,
             &crate::ClientHelloOptions::legacy(),
         )
         .expect("default");
 
-    let conn_aes: TlsConnection<Init, RustCrypto> = TlsConnection::new(FIXTURE_RANDOM, x25519());
+    let conn_aes: TlsConnection<Init, RustCrypto> =
+        TlsConnection::new(&mut RustCrypto, FIXTURE_RANDOM, KeyShares::new(x25519())).unwrap();
     let mut out_aes = [0u8; 256];
     let aes_opts = crate::ClientHelloOptions {
         hostname: None,
@@ -94,11 +96,18 @@ fn write_client_hello_with_aes_only_narrows_cipher_suites() {
         session_id: None,
         alpn: None,
         suites: crate::SuiteList::AesOnly,
+        omit_ecdsa_p256: false,
         omit_ecdsa_p384: false,
         omit_ed25519: false,
+        omit_rsa: false,
     };
     let (written_aes, _) = conn_aes
-        .write_client_hello_to_slice_with(&mut out_aes[..], &FIXTURE_X25519_PUB, &aes_opts)
+        .write_client_hello_to_slice_with(
+            &mut RustCrypto,
+            &mut out_aes[..],
+            &FIXTURE_X25519_PUB,
+            &aes_opts,
+        )
         .expect("aes-only");
 
     assert_eq!(written_aes + 2, written_default);
@@ -116,10 +125,10 @@ fn write_client_hello_with_aes_only_narrows_cipher_suites() {
 // Tests asserting byte-exact AES-128-GCM / Ed25519 fixtures. Grouped under
 // one gate (the seed-0 wire bytes only match an AES+Ed25519, no-RSA build).
 #[cfg(all(
-    not(feature = "rsa"),
+    not(feature = "rsa-certs"),
     not(feature = "chacha20"),
     not(feature = "mldsa"),
-    not(feature = "ecdsa"),
+    not(feature = "ecdsa-certs"),
     not(feature = "mlkem")
 ))]
 mod aes_only {
@@ -150,8 +159,10 @@ mod aes_only {
             session_id: None,
             alpn: None,
             suites: crate::SuiteList::Default,
+            omit_ecdsa_p256: false,
             omit_ecdsa_p384: false,
             omit_ed25519: false,
+            omit_rsa: false,
         }
     }
 
@@ -221,10 +232,12 @@ mod aes_only {
             &FIXTURE_CLIENT_X25519_PRIV,
         )
         .unwrap();
-        let conn: TlsConnection<Init, RustCrypto> = TlsConnection::new(FIXTURE_RANDOM, priv_zb);
+        let conn: TlsConnection<Init, RustCrypto> =
+            TlsConnection::new(&mut RustCrypto, FIXTURE_RANDOM, KeyShares::new(priv_zb)).unwrap();
         let mut out = [0u8; 256];
         let (written, _next) = conn
             .write_client_hello_to_slice_with(
+                &mut RustCrypto,
                 &mut out[..],
                 &FIXTURE_X25519_PUB,
                 &crate::ClientHelloOptions::legacy(),
@@ -246,7 +259,8 @@ mod aes_only {
             &FIXTURE_CLIENT_X25519_PRIV,
         )
         .unwrap();
-        let conn: TlsConnection<Init, RustCrypto> = TlsConnection::new(FIXTURE_RANDOM, priv_zb);
+        let conn: TlsConnection<Init, RustCrypto> =
+            TlsConnection::new(&mut RustCrypto, FIXTURE_RANDOM, KeyShares::new(priv_zb)).unwrap();
         let mut out = [0u8; 256];
         let opts = crate::ClientHelloOptions {
             hostname: None,
@@ -254,11 +268,18 @@ mod aes_only {
             session_id: None,
             alpn: None,
             suites: crate::SuiteList::Default,
+            omit_ecdsa_p256: false,
             omit_ecdsa_p384: false,
             omit_ed25519: false,
+            omit_rsa: false,
         };
         let (written, _next) = conn
-            .write_client_hello_to_slice_with(&mut out[..], &FIXTURE_X25519_PUB, &opts)
+            .write_client_hello_to_slice_with(
+                &mut RustCrypto,
+                &mut out[..],
+                &FIXTURE_X25519_PUB,
+                &opts,
+            )
             .expect("write_client_hello_to_slice_with");
         // +6 vs legacy = 4-byte ext header + 2-byte u16 value.
         assert_eq!(written, crate::CLIENT_HELLO_LEN + 6);
@@ -277,13 +298,19 @@ mod aes_only {
             &FIXTURE_CLIENT_X25519_PRIV,
         )
         .unwrap();
-        let conn: TlsConnection<Init, RustCrypto> = TlsConnection::new(FIXTURE_RANDOM, priv_zb);
+        let conn: TlsConnection<Init, RustCrypto> =
+            TlsConnection::new(&mut RustCrypto, FIXTURE_RANDOM, KeyShares::new(priv_zb)).unwrap();
         const BUF_LEN: usize = 256;
         let mut out = [0u8; BUF_LEN];
         let written = {
             let mut cursor: &mut [u8] = &mut out[..];
             let _conn = conn
-                .write_client_hello_with(&mut cursor, &FIXTURE_X25519_PUB, &fixture_opts())
+                .write_client_hello_with(
+                    &mut RustCrypto,
+                    &mut cursor,
+                    &FIXTURE_X25519_PUB,
+                    &fixture_opts(),
+                )
                 .expect("write_client_hello_with");
             BUF_LEN - cursor.len()
         };
@@ -297,14 +324,22 @@ mod aes_only {
             &FIXTURE_CLIENT_X25519_PRIV,
         )
         .unwrap();
-        let conn: TlsConnection<Init, RustCrypto> = TlsConnection::new(FIXTURE_RANDOM, priv_zb);
+        let conn: TlsConnection<Init, RustCrypto> =
+            TlsConnection::new(&mut RustCrypto, FIXTURE_RANDOM, KeyShares::new(priv_zb)).unwrap();
         let mut out_buf = [0u8; 256];
         let mut cursor: &mut [u8] = &mut out_buf[..];
         let conn = conn
-            .write_client_hello_with(&mut cursor, &FIXTURE_X25519_PUB, &fixture_opts())
+            .write_client_hello_with(
+                &mut RustCrypto,
+                &mut cursor,
+                &FIXTURE_X25519_PUB,
+                &fixture_opts(),
+            )
             .unwrap();
 
-        let negotiated = conn.read_server_hello(&FIXTURE_SERVER_HELLO).unwrap();
+        let negotiated = conn
+            .read_server_hello(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
+            .unwrap();
         match negotiated {
             #[cfg(feature = "cipher-aes")]
             NegotiatedSuite::Aes128Gcm(_) => {}
@@ -337,7 +372,8 @@ mod aes_only {
             &FIXTURE_CLIENT_X25519_PRIV,
         )
         .unwrap();
-        let conn: TlsConnection<Init, RustCrypto> = TlsConnection::new(FIXTURE_RANDOM, priv_zb);
+        let conn: TlsConnection<Init, RustCrypto> =
+            TlsConnection::new(&mut RustCrypto, FIXTURE_RANDOM, KeyShares::new(priv_zb)).unwrap();
         let opts = crate::ClientHelloOptions {
             session_id,
             ..fixture_opts()
@@ -345,9 +381,9 @@ mod aes_only {
         let mut out = [0u8; 256];
         let mut cursor: &mut [u8] = &mut out[..];
         let conn = conn
-            .write_client_hello_with(&mut cursor, &FIXTURE_X25519_PUB, &opts)
+            .write_client_hello_with(&mut RustCrypto, &mut cursor, &FIXTURE_X25519_PUB, &opts)
             .unwrap();
-        conn.read_server_hello(sh)
+        conn.read_server_hello(&mut RustCrypto, sh)
     }
 
     #[test]
@@ -357,14 +393,15 @@ mod aes_only {
             &FIXTURE_CLIENT_X25519_PRIV,
         )
         .unwrap();
-        let conn: TlsConnection<Init, RustCrypto> = TlsConnection::new(FIXTURE_RANDOM, priv_zb);
+        let conn: TlsConnection<Init, RustCrypto> =
+            TlsConnection::new(&mut RustCrypto, FIXTURE_RANDOM, KeyShares::new(priv_zb)).unwrap();
         let opts = crate::ClientHelloOptions {
             session_id: Some(&ID),
             ..fixture_opts()
         };
         let mut out = [0u8; 256];
         let mut cursor: &mut [u8] = &mut out[..];
-        conn.write_client_hello_with(&mut cursor, &FIXTURE_X25519_PUB, &opts)
+        conn.write_client_hello_with(&mut RustCrypto, &mut cursor, &FIXTURE_X25519_PUB, &opts)
             .unwrap();
         // record(5) + hs header(4) + legacy_version(2) + random(32) => the
         // session_id length byte sits at offset 43, its 32 bytes at 44..76.
@@ -379,14 +416,15 @@ mod aes_only {
             &FIXTURE_CLIENT_X25519_PRIV,
         )
         .unwrap();
-        let conn: TlsConnection<Init, RustCrypto> = TlsConnection::new(FIXTURE_RANDOM, priv_zb);
+        let conn: TlsConnection<Init, RustCrypto> =
+            TlsConnection::new(&mut RustCrypto, FIXTURE_RANDOM, KeyShares::new(priv_zb)).unwrap();
         let opts = crate::ClientHelloOptions {
             alpn: Some(&PROTOS),
             ..fixture_opts()
         };
         let mut out = [0u8; 256];
         let mut cursor: &mut [u8] = &mut out[..];
-        conn.write_client_hello_with(&mut cursor, &FIXTURE_X25519_PUB, &opts)
+        conn.write_client_hello_with(&mut RustCrypto, &mut cursor, &FIXTURE_X25519_PUB, &opts)
             .unwrap();
         let n = 256 - cursor.len();
         // ext type 0x0010 | ext_data_len 0x0005 | list_len 0x0003 | name_len
@@ -447,14 +485,20 @@ mod aes_only {
             &FIXTURE_CLIENT_X25519_PRIV,
         )
         .unwrap();
-        let conn: TlsConnection<Init, RustCrypto> = TlsConnection::new(FIXTURE_RANDOM, priv_zb);
+        let conn: TlsConnection<Init, RustCrypto> =
+            TlsConnection::new(&mut RustCrypto, FIXTURE_RANDOM, KeyShares::new(priv_zb)).unwrap();
         let mut out_buf = [0u8; 256];
         let mut cursor: &mut [u8] = &mut out_buf[..];
         let conn = conn
-            .write_client_hello_with(&mut cursor, &FIXTURE_X25519_PUB, &fixture_opts())
+            .write_client_hello_with(
+                &mut RustCrypto,
+                &mut cursor,
+                &FIXTURE_X25519_PUB,
+                &fixture_opts(),
+            )
             .unwrap();
         let mut conn = conn
-            .read_server_hello(&FIXTURE_SERVER_HELLO)
+            .read_server_hello(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
             .unwrap()
             .assume_aes_128_gcm()
             .unwrap();
@@ -467,7 +511,8 @@ mod aes_only {
         assert_eq!(step, FlightStep::Ready);
 
         let done = conn
-            .finalize_server_flight::<512, RustCrypto>(
+            .finalize_server_flight::<512, _>(
+                &mut RustCrypto,
                 &reassembler,
                 &fixture_prepared(),
                 &fixture_leaf_view(),
@@ -475,11 +520,11 @@ mod aes_only {
             .expect("finalize_server_flight");
         match &done.state.server_pubkey {
             ServerPubkeyOwned::Ed25519(pk) => assert_eq!(pk, &EXPECTED_SERVER_ID_PUB),
-            #[cfg(feature = "rsa")]
+            #[cfg(feature = "rsa-certs")]
             ServerPubkeyOwned::Rsa { .. } => panic!("expected Ed25519 pubkey"),
             #[cfg(feature = "mldsa")]
             ServerPubkeyOwned::MlDsa(_) => panic!("expected Ed25519 pubkey"),
-            #[cfg(feature = "ecdsa")]
+            #[cfg(feature = "ecdsa-certs")]
             ServerPubkeyOwned::EcdsaP256(_) | ServerPubkeyOwned::EcdsaP384(_) => {
                 panic!("expected Ed25519 pubkey")
             }
@@ -492,20 +537,27 @@ mod aes_only {
             &FIXTURE_CLIENT_X25519_PRIV,
         )
         .unwrap();
-        let conn: TlsConnection<Init, RustCrypto> = TlsConnection::new(FIXTURE_RANDOM, priv_zb);
+        let conn: TlsConnection<Init, RustCrypto> =
+            TlsConnection::new(&mut RustCrypto, FIXTURE_RANDOM, KeyShares::new(priv_zb)).unwrap();
         let mut out_buf = [0u8; 256];
         let mut cursor: &mut [u8] = &mut out_buf[..];
         let conn = conn
-            .write_client_hello_with(&mut cursor, &FIXTURE_X25519_PUB, &fixture_opts())
+            .write_client_hello_with(
+                &mut RustCrypto,
+                &mut cursor,
+                &FIXTURE_X25519_PUB,
+                &fixture_opts(),
+            )
             .unwrap();
         let conn = conn
-            .read_server_hello(&FIXTURE_SERVER_HELLO)
+            .read_server_hello(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
             .unwrap()
             .assume_aes_128_gcm()
             .unwrap();
 
         let reassembler: ServerFlightReassembler<512> = ServerFlightReassembler::new();
-        let err = match conn.finalize_server_flight::<512, RustCrypto>(
+        let err = match conn.finalize_server_flight::<512, _>(
+            &mut RustCrypto,
             &reassembler,
             &fixture_prepared(),
             &fixture_leaf_view(),
@@ -522,14 +574,20 @@ mod aes_only {
             &FIXTURE_CLIENT_X25519_PRIV,
         )
         .unwrap();
-        let conn: TlsConnection<Init, RustCrypto> = TlsConnection::new(FIXTURE_RANDOM, priv_zb);
+        let conn: TlsConnection<Init, RustCrypto> =
+            TlsConnection::new(&mut RustCrypto, FIXTURE_RANDOM, KeyShares::new(priv_zb)).unwrap();
         let mut out_buf = [0u8; 256];
         let mut cursor: &mut [u8] = &mut out_buf[..];
         let conn = conn
-            .write_client_hello_with(&mut cursor, &FIXTURE_X25519_PUB, &fixture_opts())
+            .write_client_hello_with(
+                &mut RustCrypto,
+                &mut cursor,
+                &FIXTURE_X25519_PUB,
+                &fixture_opts(),
+            )
             .unwrap();
         let mut conn = conn
-            .read_server_hello(&FIXTURE_SERVER_HELLO)
+            .read_server_hello(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
             .unwrap()
             .assume_aes_128_gcm()
             .unwrap();
@@ -558,14 +616,20 @@ mod aes_only {
             &FIXTURE_CLIENT_X25519_PRIV,
         )
         .unwrap();
-        let conn: TlsConnection<Init, RustCrypto> = TlsConnection::new(FIXTURE_RANDOM, priv_zb);
+        let conn: TlsConnection<Init, RustCrypto> =
+            TlsConnection::new(&mut RustCrypto, FIXTURE_RANDOM, KeyShares::new(priv_zb)).unwrap();
         let mut out_buf = [0u8; 256];
         let mut cursor: &mut [u8] = &mut out_buf[..];
         let conn = conn
-            .write_client_hello_with(&mut cursor, &FIXTURE_X25519_PUB, &fixture_opts())
+            .write_client_hello_with(
+                &mut RustCrypto,
+                &mut cursor,
+                &FIXTURE_X25519_PUB,
+                &fixture_opts(),
+            )
             .unwrap();
         let mut conn_copy = conn
-            .read_server_hello(&FIXTURE_SERVER_HELLO)
+            .read_server_hello(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
             .unwrap()
             .assume_aes_128_gcm()
             .unwrap();
@@ -581,21 +645,27 @@ mod aes_only {
             &FIXTURE_CLIENT_X25519_PRIV,
         )
         .unwrap();
-        let conn: TlsConnection<Init, RustCrypto> = TlsConnection::new(FIXTURE_RANDOM, priv_zb);
+        let conn: TlsConnection<Init, RustCrypto> =
+            TlsConnection::new(&mut RustCrypto, FIXTURE_RANDOM, KeyShares::new(priv_zb)).unwrap();
         let mut out_buf = [0u8; 256];
         let mut cursor: &mut [u8] = &mut out_buf[..];
         let conn = conn
-            .write_client_hello_with(&mut cursor, &FIXTURE_X25519_PUB, &fixture_opts())
+            .write_client_hello_with(
+                &mut RustCrypto,
+                &mut cursor,
+                &FIXTURE_X25519_PUB,
+                &fixture_opts(),
+            )
             .unwrap();
         let mut conn_inplace = conn
-            .read_server_hello(&FIXTURE_SERVER_HELLO)
+            .read_server_hello(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
             .unwrap()
             .assume_aes_128_gcm()
             .unwrap();
         let mut inplace_reasm: ServerFlightReassembler<512> = ServerFlightReassembler::new();
         let mut record_buf = FIXTURE_PACKET_3;
         let step_inplace = conn_inplace
-            .feed_server_record_inplace(&mut record_buf[..], &mut inplace_reasm)
+            .feed_server_record_inplace(&mut RustCrypto, &mut record_buf[..], &mut inplace_reasm)
             .unwrap();
 
         assert_eq!(step_copy, step_inplace);
@@ -609,14 +679,20 @@ mod aes_only {
             &FIXTURE_CLIENT_X25519_PRIV,
         )
         .unwrap();
-        let conn: TlsConnection<Init, RustCrypto> = TlsConnection::new(FIXTURE_RANDOM, priv_zb);
+        let conn: TlsConnection<Init, RustCrypto> =
+            TlsConnection::new(&mut RustCrypto, FIXTURE_RANDOM, KeyShares::new(priv_zb)).unwrap();
         let mut out_buf = [0u8; 256];
         let mut cursor: &mut [u8] = &mut out_buf[..];
         let conn = conn
-            .write_client_hello_with(&mut cursor, &FIXTURE_X25519_PUB, &fixture_opts())
+            .write_client_hello_with(
+                &mut RustCrypto,
+                &mut cursor,
+                &FIXTURE_X25519_PUB,
+                &fixture_opts(),
+            )
             .unwrap();
         let mut conn = conn
-            .read_server_hello(&FIXTURE_SERVER_HELLO)
+            .read_server_hello(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
             .unwrap()
             .assume_aes_128_gcm()
             .unwrap();
@@ -624,14 +700,14 @@ mod aes_only {
         let mut reassembler: ServerFlightReassembler<512> = ServerFlightReassembler::new();
         let mut ccs_record = [0x14u8, 0x03, 0x03, 0x00, 0x01, 0x01];
         let step = conn
-            .feed_server_record_inplace(&mut ccs_record, &mut reassembler)
+            .feed_server_record_inplace(&mut RustCrypto, &mut ccs_record, &mut reassembler)
             .unwrap();
         assert_eq!(step, FlightStep::Pending);
         assert_eq!(conn.state.seq_in, 0);
 
         let mut flight = FIXTURE_PACKET_3;
         let step = conn
-            .feed_server_record_inplace(&mut flight[..], &mut reassembler)
+            .feed_server_record_inplace(&mut RustCrypto, &mut flight[..], &mut reassembler)
             .unwrap();
         assert_eq!(step, FlightStep::Ready);
         assert_eq!(conn.state.seq_in, 1);
@@ -643,14 +719,20 @@ mod aes_only {
             &FIXTURE_CLIENT_X25519_PRIV,
         )
         .unwrap();
-        let conn: TlsConnection<Init, RustCrypto> = TlsConnection::new(FIXTURE_RANDOM, priv_zb);
+        let conn: TlsConnection<Init, RustCrypto> =
+            TlsConnection::new(&mut RustCrypto, FIXTURE_RANDOM, KeyShares::new(priv_zb)).unwrap();
         let mut out = [0u8; 256];
         let mut cursor: &mut [u8] = &mut out[..];
         let conn = conn
-            .write_client_hello_with(&mut cursor, &FIXTURE_X25519_PUB, &fixture_opts())
+            .write_client_hello_with(
+                &mut RustCrypto,
+                &mut cursor,
+                &FIXTURE_X25519_PUB,
+                &fixture_opts(),
+            )
             .unwrap();
         let mut conn = conn
-            .read_server_hello(&FIXTURE_SERVER_HELLO)
+            .read_server_hello(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
             .unwrap()
             .assume_aes_128_gcm()
             .unwrap();
@@ -659,7 +741,8 @@ mod aes_only {
         conn.feed_server_record(&FIXTURE_PACKET_3, &mut reassembler, &mut scratch)
             .unwrap();
         let conn = conn
-            .finalize_server_flight::<512, RustCrypto>(
+            .finalize_server_flight::<512, _>(
+                &mut RustCrypto,
                 &reassembler,
                 &fixture_prepared(),
                 &fixture_leaf_view(),
@@ -667,7 +750,9 @@ mod aes_only {
             .unwrap();
 
         let mut fin_buf = [0u8; 64];
-        let (fin_record, _conn) = conn.finish_handshake(&mut fin_buf).unwrap();
+        let (fin_record, _conn) = conn
+            .finish_handshake(&mut RustCrypto, &mut fin_buf)
+            .unwrap();
         assert_eq!(fin_record, &FIXTURE_PACKET_4[..]);
     }
 
@@ -677,14 +762,20 @@ mod aes_only {
             &FIXTURE_CLIENT_X25519_PRIV,
         )
         .unwrap();
-        let conn: TlsConnection<Init, RustCrypto> = TlsConnection::new(FIXTURE_RANDOM, priv_zb);
+        let conn: TlsConnection<Init, RustCrypto> =
+            TlsConnection::new(&mut RustCrypto, FIXTURE_RANDOM, KeyShares::new(priv_zb)).unwrap();
         let mut ch_buf = [0u8; 256];
         let mut cursor: &mut [u8] = &mut ch_buf[..];
         let conn = conn
-            .write_client_hello_with(&mut cursor, &FIXTURE_X25519_PUB, &fixture_opts())
+            .write_client_hello_with(
+                &mut RustCrypto,
+                &mut cursor,
+                &FIXTURE_X25519_PUB,
+                &fixture_opts(),
+            )
             .unwrap();
         let mut conn = conn
-            .read_server_hello(&FIXTURE_SERVER_HELLO)
+            .read_server_hello(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
             .unwrap()
             .assume_aes_128_gcm()
             .unwrap();
@@ -693,7 +784,8 @@ mod aes_only {
         conn.feed_server_record(&FIXTURE_PACKET_3, &mut reassembler, &mut scratch)
             .unwrap();
         let conn = conn
-            .finalize_server_flight::<512, RustCrypto>(
+            .finalize_server_flight::<512, _>(
+                &mut RustCrypto,
                 &reassembler,
                 &fixture_prepared(),
                 &fixture_leaf_view(),
@@ -701,11 +793,18 @@ mod aes_only {
             .unwrap();
 
         let mut fin_buf = [0u8; 64];
-        let (_fin, mut conn) = conn.finish_handshake(&mut fin_buf).unwrap();
+        let (_fin, mut conn) = conn
+            .finish_handshake(&mut RustCrypto, &mut fin_buf)
+            .unwrap();
 
         let mut rec_buf = [0u8; 80];
         let rec = conn
-            .encrypt_record(PACKET_5_PLAINTEXT, CT_APPLICATION_DATA, &mut rec_buf)
+            .encrypt_record(
+                &mut RustCrypto,
+                PACKET_5_PLAINTEXT,
+                CT_APPLICATION_DATA,
+                &mut rec_buf,
+            )
             .unwrap();
         assert_eq!(rec, &FIXTURE_PACKET_5[..]);
         assert_eq!(conn.state.seq_out, 1);
@@ -717,14 +816,20 @@ mod aes_only {
             &FIXTURE_CLIENT_X25519_PRIV,
         )
         .unwrap();
-        let conn: TlsConnection<Init, RustCrypto> = TlsConnection::new(FIXTURE_RANDOM, priv_zb);
+        let conn: TlsConnection<Init, RustCrypto> =
+            TlsConnection::new(&mut RustCrypto, FIXTURE_RANDOM, KeyShares::new(priv_zb)).unwrap();
         let mut ch_buf = [0u8; 256];
         let mut cursor: &mut [u8] = &mut ch_buf[..];
         let conn = conn
-            .write_client_hello_with(&mut cursor, &FIXTURE_X25519_PUB, &fixture_opts())
+            .write_client_hello_with(
+                &mut RustCrypto,
+                &mut cursor,
+                &FIXTURE_X25519_PUB,
+                &fixture_opts(),
+            )
             .unwrap();
         let mut conn = conn
-            .read_server_hello(&FIXTURE_SERVER_HELLO)
+            .read_server_hello(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
             .unwrap()
             .assume_aes_128_gcm()
             .unwrap();
@@ -733,7 +838,8 @@ mod aes_only {
         conn.feed_server_record(&FIXTURE_PACKET_3, &mut reassembler, &mut scratch)
             .unwrap();
         let conn = conn
-            .finalize_server_flight::<512, RustCrypto>(
+            .finalize_server_flight::<512, _>(
+                &mut RustCrypto,
                 &reassembler,
                 &fixture_prepared(),
                 &fixture_leaf_view(),
@@ -744,7 +850,9 @@ mod aes_only {
         assert!(matches!(conn.server_pubkey(), ServerPubkey::Ed25519(_, _)));
 
         let mut fin_buf = [0u8; 64];
-        let (_fin, mut conn) = conn.finish_handshake(&mut fin_buf).unwrap();
+        let (_fin, mut conn) = conn
+            .finish_handshake(&mut RustCrypto, &mut fin_buf)
+            .unwrap();
 
         let mut pt = [0u8; 64];
         let (content, ct) = conn.decrypt_record(&FIXTURE_PACKET_6, &mut pt).unwrap();
@@ -759,14 +867,20 @@ mod aes_only {
             &FIXTURE_CLIENT_X25519_PRIV,
         )
         .unwrap();
-        let conn: TlsConnection<Init, RustCrypto> = TlsConnection::new(FIXTURE_RANDOM, priv_zb);
+        let conn: TlsConnection<Init, RustCrypto> =
+            TlsConnection::new(&mut RustCrypto, FIXTURE_RANDOM, KeyShares::new(priv_zb)).unwrap();
         let mut ch_buf = [0u8; 256];
         let mut cursor: &mut [u8] = &mut ch_buf[..];
         let conn = conn
-            .write_client_hello_with(&mut cursor, &FIXTURE_X25519_PUB, &fixture_opts())
+            .write_client_hello_with(
+                &mut RustCrypto,
+                &mut cursor,
+                &FIXTURE_X25519_PUB,
+                &fixture_opts(),
+            )
             .unwrap();
         let mut conn = conn
-            .read_server_hello(&FIXTURE_SERVER_HELLO)
+            .read_server_hello(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
             .unwrap()
             .assume_aes_128_gcm()
             .unwrap();
@@ -775,17 +889,20 @@ mod aes_only {
         conn.feed_server_record(&FIXTURE_PACKET_3, &mut reassembler, &mut scratch)
             .unwrap();
         let conn = conn
-            .finalize_server_flight::<512, RustCrypto>(
+            .finalize_server_flight::<512, _>(
+                &mut RustCrypto,
                 &reassembler,
                 &fixture_prepared(),
                 &fixture_leaf_view(),
             )
             .unwrap();
         let mut fin_buf = [0u8; 64];
-        let (_fin, conn) = conn.finish_handshake(&mut fin_buf).unwrap();
+        let (_fin, conn) = conn
+            .finish_handshake(&mut RustCrypto, &mut fin_buf)
+            .unwrap();
 
         let mut alert_buf = [0u8; 64];
-        let alert = conn.close_notify(&mut alert_buf).unwrap();
+        let alert = conn.close_notify(&mut RustCrypto, &mut alert_buf).unwrap();
         assert_eq!(alert[0], CT_APPLICATION_DATA);
         assert_eq!(&alert[1..3], &[0x03, 0x03]);
         let body_len = u16::from_be_bytes([alert[3], alert[4]]) as usize;
@@ -799,20 +916,28 @@ mod aes_only {
             &FIXTURE_CLIENT_X25519_PRIV,
         )
         .unwrap();
-        let conn: TlsConnection<Init, RustCrypto> = TlsConnection::new(FIXTURE_RANDOM, priv_zb);
+        let conn: TlsConnection<Init, RustCrypto> =
+            TlsConnection::new(&mut RustCrypto, FIXTURE_RANDOM, KeyShares::new(priv_zb)).unwrap();
         let mut out_buf = [0u8; 256];
         let mut cursor: &mut [u8] = &mut out_buf[..];
         let conn = conn
-            .write_client_hello_with(&mut cursor, &FIXTURE_X25519_PUB, &fixture_opts())
+            .write_client_hello_with(
+                &mut RustCrypto,
+                &mut cursor,
+                &FIXTURE_X25519_PUB,
+                &fixture_opts(),
+            )
             .unwrap();
 
-        let negotiated = conn.read_server_hello(&FIXTURE_SERVER_HELLO).unwrap();
+        let negotiated = conn
+            .read_server_hello(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
+            .unwrap();
         let _conn = negotiated
             .assume_aes_128_gcm()
             .expect("assume_aes_128_gcm should accept an AES handshake");
     }
 
-    type AppConn = TlsConnection<AppData<Aes128GcmSha256>, RustCrypto>;
+    type AppConn = TlsConnection<AppData<Aes128GcmSha256, RustCrypto>, RustCrypto>;
 
     fn app_secret(byte: u8) -> Secret {
         Secret::new(crate::newtype::ZeroBuf::<32>::new([byte; 32]))
@@ -825,15 +950,16 @@ mod aes_only {
     #[test]
     fn encrypt_handshake_flight_fragments_to_peer_record_size_limit() {
         let keys =
-            crate::aead::RecordKeys::<Aes128GcmSha256>::derive::<RustCrypto>(&app_secret(0x55))
+            crate::aead::RecordKeys::<Aes128GcmSha256>::derive(&mut RustCrypto, &app_secret(0x55))
                 .unwrap();
         let plaintext: Vec<u8> = (0..200u32).map(|i| i as u8).collect();
 
         // Peer RSL 64 → each record's inner plaintext (data + content-type) ≤ 64.
         let mut out = [0u8; 1024];
-        let blob = super::encrypt_handshake_flight(&keys, &plaintext, 64, &mut out)
-            .unwrap()
-            .to_vec();
+        let blob =
+            super::encrypt_handshake_flight(&mut RustCrypto, &keys, &plaintext, 64, &mut out)
+                .unwrap()
+                .to_vec();
 
         let mut recovered = Vec::new();
         let mut rest = &blob[..];
@@ -857,7 +983,9 @@ mod aes_only {
 
         // A large RSL emits a single record.
         let mut out2 = [0u8; 1024];
-        let blob2 = super::encrypt_handshake_flight(&keys, &plaintext, 16385, &mut out2).unwrap();
+        let blob2 =
+            super::encrypt_handshake_flight(&mut RustCrypto, &keys, &plaintext, 16385, &mut out2)
+                .unwrap();
         let len = 5 + u16::from_be_bytes([blob2[3], blob2[4]]) as usize;
         assert_eq!(len, blob2.len(), "a large RSL emits one record");
     }
@@ -866,8 +994,12 @@ mod aes_only {
     /// secrets: the server's send secret is the client's receive secret and
     /// vice versa, so records cross-decrypt.
     fn mirrored_pair() -> (AppConn, AppConn) {
-        let client = AppConn::from_app_secrets(app_secret(0x11), app_secret(0x22), 0, 0).unwrap();
-        let server = AppConn::from_app_secrets(app_secret(0x22), app_secret(0x11), 0, 0).unwrap();
+        let client =
+            AppConn::from_app_secrets(&mut RustCrypto, app_secret(0x11), app_secret(0x22), 0, 0)
+                .unwrap();
+        let server =
+            AppConn::from_app_secrets(&mut RustCrypto, app_secret(0x22), app_secret(0x11), 0, 0)
+                .unwrap();
         (client, server)
     }
 
@@ -881,23 +1013,31 @@ mod aes_only {
         // Server → client KeyUpdate(update_requested=1), then server rotates
         // its own send keys.
         let mut sbuf = [0u8; 64];
-        let n = server.encrypt_key_update(true, &mut sbuf).unwrap().len();
+        let n = server
+            .encrypt_key_update(&mut RustCrypto, true, &mut sbuf)
+            .unwrap()
+            .len();
         let mut ku = [0u8; 64];
         ku[..n].copy_from_slice(&sbuf[..n]);
-        server.apply_send_key_update().unwrap();
+        server.apply_send_key_update(&mut RustCrypto).unwrap();
 
         // Client reads it under the *old* receive keys, then rotates.
         let mut pt = [0u8; 64];
         let (content, ct) = client.decrypt_record(&ku[..n], &mut pt).unwrap();
         assert_eq!(ct, CT_HANDSHAKE);
         assert_eq!(content, &[HS_KEY_UPDATE, 0x00, 0x00, 0x01, 0x01]);
-        client.apply_recv_key_update().unwrap();
+        client.apply_recv_key_update(&mut RustCrypto).unwrap();
 
         // Server app record under its rotated send keys decrypts on the
         // client's rotated receive keys, at reset seq 0.
         let mut abuf = [0u8; 96];
         let an = server
-            .encrypt_record(b"after the update", CT_APPLICATION_DATA, &mut abuf)
+            .encrypt_record(
+                &mut RustCrypto,
+                b"after the update",
+                CT_APPLICATION_DATA,
+                &mut abuf,
+            )
             .unwrap()
             .len();
         let mut arec = [0u8; 96];
@@ -910,20 +1050,28 @@ mod aes_only {
 
         // Reverse direction: client → server KeyUpdate(0), client rotates send.
         let mut cbuf = [0u8; 64];
-        let cn = client.encrypt_key_update(false, &mut cbuf).unwrap().len();
+        let cn = client
+            .encrypt_key_update(&mut RustCrypto, false, &mut cbuf)
+            .unwrap()
+            .len();
         let mut cku = [0u8; 64];
         cku[..cn].copy_from_slice(&cbuf[..cn]);
-        client.apply_send_key_update().unwrap();
+        client.apply_send_key_update(&mut RustCrypto).unwrap();
 
         let mut spt = [0u8; 64];
         let (content, ct) = server.decrypt_record(&cku[..cn], &mut spt).unwrap();
         assert_eq!(ct, CT_HANDSHAKE);
         assert_eq!(content, &[HS_KEY_UPDATE, 0x00, 0x00, 0x01, 0x00]);
-        server.apply_recv_key_update().unwrap();
+        server.apply_recv_key_update(&mut RustCrypto).unwrap();
 
         let mut c2 = [0u8; 96];
         let c2n = client
-            .encrypt_record(b"client after update", CT_APPLICATION_DATA, &mut c2)
+            .encrypt_record(
+                &mut RustCrypto,
+                b"client after update",
+                CT_APPLICATION_DATA,
+                &mut c2,
+            )
             .unwrap()
             .len();
         let mut c2rec = [0u8; 96];
@@ -933,19 +1081,256 @@ mod aes_only {
         assert_eq!(ct, CT_APPLICATION_DATA);
         assert_eq!(content, b"client after update");
     }
+
+    // The fixture handshake on a machine that checks its hash states.
+    mod machine {
+        use super::*;
+        use crate::test_machine::OneHashAtATime;
+
+        fn client_hello_sent(
+            machine: &mut OneHashAtATime,
+        ) -> Result<TlsConnection<WaitServerHello<RustCrypto, OneHashAtATime>, OneHashAtATime>, ()>
+        {
+            let priv_zb = crate::backends::ecdhe_x25519::EcdheX25519::from_secret_bytes(
+                &FIXTURE_CLIENT_X25519_PRIV,
+            )
+            .unwrap();
+            let conn: TlsConnection<Init<RustCrypto, OneHashAtATime>, OneHashAtATime> =
+                TlsConnection::new(machine, FIXTURE_RANDOM, KeyShares::new(priv_zb))
+                    .map_err(|_| ())?;
+            let mut ch_buf = [0u8; 256];
+            let mut cursor: &mut [u8] = &mut ch_buf[..];
+            conn.write_client_hello_with(machine, &mut cursor, &FIXTURE_X25519_PUB, &fixture_opts())
+                .map_err(|_| ())
+        }
+
+        /// The fixture handshake through packet 5. `Err` when a step fails.
+        /// Opening the server's flight borrows the connection, so its
+        /// failure is followed by `discard`; the other steps consume it.
+        fn replay_through_packet_5(machine: &mut OneHashAtATime) -> Result<(), ()> {
+            let mut conn = client_hello_sent(machine)?
+                .read_server_hello(machine, &FIXTURE_SERVER_HELLO)
+                .map_err(|_| ())?
+                .assume_aes_128_gcm()
+                .unwrap();
+            let mut reassembler: ServerFlightReassembler<512> = ServerFlightReassembler::new();
+            let mut packet_3 = FIXTURE_PACKET_3;
+            if conn
+                .feed_server_record_inplace(machine, &mut packet_3[..], &mut reassembler)
+                .is_err()
+            {
+                conn.discard(machine);
+                return Err(());
+            }
+            let conn = conn
+                .finalize_server_flight::<512, _>(
+                    machine,
+                    &reassembler,
+                    &fixture_prepared(),
+                    &fixture_leaf_view(),
+                )
+                .map_err(|_| ())?;
+
+            let mut fin_buf = [0u8; 64];
+            let (fin, mut conn) = conn
+                .finish_handshake(machine, &mut fin_buf)
+                .map_err(|_| ())?;
+            assert_eq!(fin, &FIXTURE_PACKET_4[..]);
+            assert!(
+                !machine.open,
+                "a connected client still holds the transcript's hash"
+            );
+
+            let mut rec_buf = [0u8; 80];
+            let sealed = conn
+                .encrypt_record(
+                    machine,
+                    PACKET_5_PLAINTEXT,
+                    CT_APPLICATION_DATA,
+                    &mut rec_buf,
+                )
+                .map(|rec| assert_eq!(rec, &FIXTURE_PACKET_5[..]))
+                .map_err(|_| ());
+            conn.discard(machine);
+            sealed
+        }
+
+        #[test]
+        fn a_refused_key_releases_the_transcript_and_the_keys_held() {
+            let mut machine = OneHashAtATime::default();
+            replay_through_packet_5(&mut machine).expect("no key is refused");
+            // The server's handshake key, the client's, and the two
+            // application keys; the first two are gone before the last two.
+            assert_eq!((machine.keys_imported, machine.keys_destroyed), (4, 4));
+            assert_eq!(machine.most_keys_held, 2);
+            for refuse_key_at in 1..=4 {
+                let mut machine = OneHashAtATime {
+                    refuse_key_at,
+                    ..OneHashAtATime::default()
+                };
+                assert!(
+                    replay_through_packet_5(&mut machine).is_err(),
+                    "key {refuse_key_at}"
+                );
+                assert!(!machine.open, "key {refuse_key_at} left a hash open");
+                assert_eq!(
+                    machine.keys_imported, machine.keys_destroyed,
+                    "key {refuse_key_at}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_failed_record_releases_the_transcript_and_its_key() {
+            let mut machine = OneHashAtATime::default();
+            replay_through_packet_5(&mut machine).expect("no record fails");
+            // The server's flight, opened while the transcript is open; the
+            // client Finished and the application record.
+            assert_eq!(machine.records, 3);
+            for fail_record_at in 1..=machine.records {
+                let mut machine = OneHashAtATime {
+                    fail_record_at,
+                    ..OneHashAtATime::default()
+                };
+                assert!(
+                    replay_through_packet_5(&mut machine).is_err(),
+                    "record {fail_record_at}"
+                );
+                assert!(!machine.open, "record {fail_record_at} left a hash open");
+                assert_eq!(machine.keys_imported, machine.keys_destroyed);
+            }
+        }
+
+        #[test]
+        fn a_failure_of_any_machine_call_releases_the_transcript() {
+            let mut machine = OneHashAtATime::default();
+            replay_through_packet_5(&mut machine).expect("no call fails");
+            assert_eq!(machine.opened, 1);
+            let calls = machine.calls;
+            assert!(calls > 20, "{calls} calls");
+            for fail_at in 1..=calls {
+                let mut machine = OneHashAtATime {
+                    fail_at,
+                    ..OneHashAtATime::default()
+                };
+                assert!(
+                    replay_through_packet_5(&mut machine).is_err(),
+                    "call {fail_at}"
+                );
+                assert!(!machine.open, "call {fail_at} left the hash open");
+                assert_eq!(
+                    machine.keys_imported, machine.keys_destroyed,
+                    "call {fail_at}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_key_update_destroys_the_key_it_replaces() {
+            let mut machine = OneHashAtATime::default();
+            let secret = |b: u8| Secret::new(zeroize::Zeroizing::new([b; 32]));
+            let mut conn = TlsConnection::<
+                AppData<Aes128GcmSha256, OneHashAtATime>,
+                OneHashAtATime,
+            >::from_app_secrets(&mut machine, secret(1), secret(2), 0, 0)
+            .unwrap();
+            conn.apply_send_key_update(&mut machine).unwrap();
+            conn.apply_recv_key_update(&mut machine).unwrap();
+            assert_eq!((machine.keys_imported, machine.keys_destroyed), (4, 2));
+            // The old key goes before the new one arrives.
+            assert_eq!(machine.most_keys_held, 2);
+
+            conn.discard(&mut machine);
+            assert_eq!(machine.keys_destroyed, 4);
+        }
+
+        #[test]
+        fn a_key_refused_in_a_key_update_leaves_that_direction_without_one() {
+            type Conn = TlsConnection<AppData<Aes128GcmSha256, OneHashAtATime>, OneHashAtATime>;
+            let secret = |b: u8| Secret::new(zeroize::Zeroizing::new([b; 32]));
+            type Update = fn(&mut Conn, &mut OneHashAtATime) -> Result<(), ConnectionError>;
+            let updates: [Update; 2] = [Conn::apply_send_key_update, Conn::apply_recv_key_update];
+            for update in updates {
+                let mut machine = OneHashAtATime::default();
+                let mut conn =
+                    Conn::from_app_secrets(&mut machine, secret(1), secret(2), 0, 0).unwrap();
+                machine.refuse_keys = true;
+                assert_eq!(
+                    update(&mut conn, &mut machine),
+                    Err(ConnectionError::Hkdf(
+                        crate::hkdf::HkdfLabelError::KeyRefused
+                    ))
+                );
+                assert_eq!((machine.keys_imported, machine.keys_destroyed), (2, 1));
+
+                // The direction stays dead when the machine has room again.
+                machine.refuse_keys = false;
+                assert!(update(&mut conn, &mut machine).is_err());
+                assert_eq!((machine.keys_imported, machine.keys_destroyed), (2, 1));
+
+                conn.discard(&mut machine);
+                assert_eq!(machine.keys_destroyed, 2);
+            }
+        }
+
+        #[test]
+        fn a_key_update_does_not_give_a_released_connection_a_key() {
+            let mut machine = OneHashAtATime::default();
+            let secret = |b: u8| Secret::new(zeroize::Zeroizing::new([b; 32]));
+            let mut conn = TlsConnection::<
+                AppData<Aes128GcmSha256, OneHashAtATime>,
+                OneHashAtATime,
+            >::from_app_secrets(&mut machine, secret(1), secret(2), 0, 0)
+            .unwrap();
+            conn.release_keys(&mut machine);
+            assert_eq!((machine.keys_imported, machine.keys_destroyed), (2, 2));
+            assert!(conn.apply_send_key_update(&mut machine).is_err());
+            assert!(conn.apply_recv_key_update(&mut machine).is_err());
+            assert_eq!(machine.key_requests, 2);
+            let mut out = [0u8; 64];
+            assert!(
+                conn.encrypt_record(&mut machine, b"x", CT_APPLICATION_DATA, &mut out)
+                    .is_err()
+            );
+        }
+
+        #[test]
+        fn discard_gives_back_the_key_of_a_handshake_abandoned_mid_flight() {
+            let mut machine = OneHashAtATime::default();
+            let conn = client_hello_sent(&mut machine)
+                .unwrap()
+                .read_server_hello(&mut machine, &FIXTURE_SERVER_HELLO)
+                .unwrap()
+                .assume_aes_128_gcm()
+                .unwrap();
+            assert!(machine.open);
+            assert_eq!((machine.keys_imported, machine.keys_destroyed), (1, 0));
+            conn.discard(&mut machine);
+            assert!(!machine.open);
+            assert_eq!((machine.keys_imported, machine.keys_destroyed), (1, 1));
+        }
+
+        #[test]
+        fn discard_releases_the_transcript_of_an_abandoned_handshake() {
+            let mut machine = OneHashAtATime::default();
+            let conn = client_hello_sent(&mut machine).unwrap();
+            assert!(machine.open);
+            conn.discard(&mut machine);
+            assert!(!machine.open);
+        }
+    }
 }
 
 #[cfg(all(
     not(feature = "chacha20"),
-    not(feature = "rsa"),
+    not(feature = "rsa-certs"),
     not(feature = "mldsa"),
-    not(feature = "ecdsa"),
+    not(feature = "ecdsa-certs"),
     not(feature = "mlkem")
 ))]
-impl<S, H, M> TlsConnection<WaitServerFlight<S, M>, H>
+impl<S, M> TlsConnection<WaitServerFlight<S, RustCrypto, M>, RustCrypto>
 where
     S: CipherSuite,
-    H: HkdfSha256,
     M: HandshakeMode,
 {
     /// CCS records skipped without bumping seq_in.
@@ -969,9 +1354,9 @@ where
 // Only caller is `feed_server_record` below — same gate.
 #[cfg(all(
     not(feature = "chacha20"),
-    not(feature = "rsa"),
+    not(feature = "rsa-certs"),
     not(feature = "mldsa"),
-    not(feature = "ecdsa"),
+    not(feature = "ecdsa-certs"),
     not(feature = "mlkem")
 ))]
 fn feed_server_record_inner<const N: usize, F>(
@@ -1017,25 +1402,25 @@ where
 
 #[cfg(all(
     not(feature = "chacha20"),
-    not(feature = "rsa"),
+    not(feature = "rsa-certs"),
     not(feature = "mldsa"),
-    not(feature = "ecdsa"),
+    not(feature = "ecdsa-certs"),
     not(feature = "mlkem")
 ))]
 impl ServerPubkeyOwned {
     pub(crate) fn as_view(&self) -> ServerPubkey<'_> {
         match self {
             Self::Ed25519(pk) => ServerPubkey::ed25519(*pk),
-            #[cfg(feature = "rsa")]
+            #[cfg(feature = "rsa-certs")]
             Self::Rsa { modulus, exponent } => ServerPubkey::Rsa {
                 modulus: &modulus[..],
                 exponent: *exponent,
             },
             #[cfg(feature = "mldsa")]
             Self::MlDsa(pk) => ServerPubkey::MlDsa(&pk[..]),
-            #[cfg(feature = "ecdsa")]
+            #[cfg(feature = "ecdsa-certs")]
             Self::EcdsaP256(pk) => ServerPubkey::EcdsaP256(&pk[..]),
-            #[cfg(feature = "ecdsa")]
+            #[cfg(feature = "ecdsa-certs")]
             Self::EcdsaP384(pk) => ServerPubkey::EcdsaP384(&pk[..]),
         }
     }
@@ -1043,15 +1428,15 @@ impl ServerPubkeyOwned {
 
 #[cfg(all(
     not(feature = "chacha20"),
-    not(feature = "rsa"),
+    not(feature = "rsa-certs"),
     not(feature = "mldsa"),
-    not(feature = "ecdsa"),
+    not(feature = "ecdsa-certs"),
     not(feature = "mlkem")
 ))]
 impl<S, H, M> TlsConnection<ServerFlightDone<S, M>, H>
 where
     S: CipherSuite,
-    H: HkdfSha256,
+    H: Machine,
     M: HandshakeMode,
 {
     pub(crate) fn server_pubkey(&self) -> ServerPubkey<'_> {

@@ -1,0 +1,4 @@
+# CertificateVerify datagram (102 bytes) of a DTLS 1.3 handshake captured from a
+# server answering the client of `dtls::client::tests::captured_handshake`:
+# TLS_AES_128_GCM_SHA256, X25519, an Ed25519 leaf, cookie round-trip.
+2e59570061c049f51f153f08ea3bcd3cd419c87f5947da34c4187cab41dcfcd779f567cab7e94452b7afd167307b3b8e8187b6817efd78bf365a5567b7bd9c5d33ef8430e1017fd6c4619e776cb157bdff0c038040fa178497a8386c95fae2ecd0cd6e3b2b7d

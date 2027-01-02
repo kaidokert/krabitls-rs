@@ -1,0 +1,4 @@
+# AppData_reply datagram (44 bytes) of a DTLS 1.3 handshake captured from a
+# server answering the client of `dtls::client::tests::captured_handshake`:
+# TLS_AES_128_GCM_SHA256, X25519, an Ed25519 leaf, cookie round-trip.
+2f9f17002748eec1b5c1b6ad2821bcf0da6db9dcb2dad6dd654c8aa807fd5b0deb80e56756c0c16bcbd03d30

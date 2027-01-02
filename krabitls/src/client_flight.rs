@@ -5,7 +5,7 @@ use crate::aead::{CipherSuite, EncryptError, RecordKeys};
 use crate::consts::{CT_HANDSHAKE, HS_CERTIFICATE, HS_CERTIFICATE_VERIFY, HS_FINISHED};
 use crate::hkdf::{HkdfLabelError, TranscriptError, TranscriptHash, finished_mac};
 use crate::newtype::{Secret, TranscriptDigest, ZeroBuf};
-use crate::traits::HkdfSha256;
+use crate::traits::Machine;
 use crate::traits::client_auth::{ClientAuth, ClientAuthError, MAX_CLIENT_SIG_LEN};
 use rand_core::TryCryptoRng;
 
@@ -19,12 +19,16 @@ pub enum ClientFinishedError {
 
 /// Build the `Finished` handshake message bytes (`u8(20) || u24(32) || verify_data`)
 /// keyed by `c_hs_traffic_secret`. Held in a `ZeroBuf` so the inline verify_data wipes on drop.
-pub(crate) fn build_finished_plaintext<H: HkdfSha256>(
+pub(crate) fn build_finished_plaintext<H: Machine>(
+    machine: &mut H,
     c_hs_traffic_secret: &Secret,
     transcript_hash_through_server_finished: &TranscriptDigest,
 ) -> Result<ZeroBuf<{ 4 + 32 }>, ClientFinishedError> {
-    let verify_data =
-        finished_mac::<H>(c_hs_traffic_secret, transcript_hash_through_server_finished)?;
+    let verify_data = finished_mac(
+        machine,
+        c_hs_traffic_secret,
+        transcript_hash_through_server_finished,
+    )?;
     let mut finished_msg = ZeroBuf::<{ 4 + 32 }>::new([0; 4 + 32]);
     finished_msg[0] = HS_FINISHED;
     crate::bytecopy::copy_bytes(&mut finished_msg[1..4], &[0x00, 0x00, 0x20]);
@@ -32,22 +36,25 @@ pub(crate) fn build_finished_plaintext<H: HkdfSha256>(
     Ok(finished_msg)
 }
 
-impl<S: CipherSuite> RecordKeys<S> {
+impl<S: CipherSuite, H: Machine> RecordKeys<S, H> {
     /// Build the client `Finished` record. Associated function — no
     /// existing `RecordKeys` instance is required at the call site.
-    pub fn build_client_finished<'a, H: HkdfSha256>(
+    pub fn build_client_finished<'a>(
+        machine: &mut H,
         c_hs_traffic_secret: &Secret,
         transcript_hash_through_server_finished: &TranscriptDigest,
         seq: u64,
         out_buf: &'a mut [u8],
     ) -> Result<&'a [u8], ClientFinishedError> {
-        let finished_msg = build_finished_plaintext::<H>(
+        let finished_msg = build_finished_plaintext(
+            machine,
             c_hs_traffic_secret,
             transcript_hash_through_server_finished,
         )?;
-        let keys = Self::derive::<H>(c_hs_traffic_secret)?;
-        let record = keys.encrypt_record(&finished_msg[..], CT_HANDSHAKE, seq, out_buf)?;
-        Ok(record)
+        let keys = Self::derive(machine, c_hs_traffic_secret)?;
+        let record = keys.encrypt_record(machine, &finished_msg[..], CT_HANDSHAKE, seq, out_buf);
+        keys.destroy(machine);
+        Ok(record?)
     }
 }
 
@@ -212,14 +219,20 @@ pub fn build_client_empty_certificate<'a>(
 /// Serialize the client `CertificateVerify` handshake message (RFC 8446
 /// §4.4.3): sign the transcript-bound content with the caller's signer, then
 /// frame `scheme || signature`. Returns the plaintext handshake bytes.
-pub fn build_client_certificate_verify<'a, R: TryCryptoRng + ?Sized, A: ClientAuth<R> + ?Sized>(
+pub fn build_client_certificate_verify<
+    'a,
+    R: TryCryptoRng + ?Sized,
+    H: ?Sized,
+    A: ClientAuth<R, H> + ?Sized,
+>(
     auth: &A,
+    machine: &mut H,
     transcript_hash_through_client_cert: &TranscriptDigest,
     rng: &mut R,
     out: &'a mut [u8],
 ) -> Result<&'a [u8], ClientAuthFlightError> {
     let signed = certificate_verify_signed_content(transcript_hash_through_client_cert);
-    let sig = auth.sign(&signed, rng)?;
+    let sig = auth.sign(machine, &signed, rng)?;
 
     let body_len = 2 + 2 + sig.len();
     let total = 4 + body_len;
@@ -263,10 +276,10 @@ pub trait ClientAuthPolicy {
 
 /// The signing half of a client-auth policy, split from the rng-agnostic
 /// [`ClientAuthPolicy`] consts so buffer sizing stays independent of the RNG
-/// type. Parameterized over the connection RNG `R` (rather than a generic
-/// `build_flight<R>` method) so a policy erasing its signer behind
-/// `dyn ClientAuth<R>` can call it — see [`ClientAuth`].
-pub trait ClientAuthSign<R: TryCryptoRng + ?Sized>: ClientAuthPolicy {
+/// type. Parameterized over the connection RNG `R` and machine `H` (rather
+/// than generic methods) so a policy erasing its signer behind
+/// `dyn ClientAuth<R, H>` can call it — see [`ClientAuth`].
+pub trait ClientAuthSign<R: TryCryptoRng + ?Sized, H: Machine>: ClientAuthPolicy {
     /// Build the coalesced client second-flight plaintext (`Certificate [||
     /// CertificateVerify] || Finished`) in response to a `CertificateRequest`,
     /// folding each message into `transcript`. `transcript` is positioned at
@@ -278,8 +291,14 @@ pub trait ClientAuthSign<R: TryCryptoRng + ?Sized>: ClientAuthPolicy {
     /// [`ClientAuth::sign`] for randomized / blinded signature schemes. `out`
     /// is scratch sized by [`MAX_CLIENT_AUTH_FLIGHT`]. `Err` aborts the
     /// handshake — e.g. no certificate, or no mutual scheme.
-    fn build_flight<'a, H: HkdfSha256>(
+    ///
+    /// The hashing, the signature and the Finished MAC run on `machine`, the
+    /// one `transcript` was started on.
+    // Each argument is a distinct borrowed resource of the handshake.
+    #[allow(clippy::too_many_arguments)]
+    fn build_flight<'a>(
         &self,
+        machine: &mut H,
         cert_request_context: &[u8],
         cert_request_sig_algs: &[u8],
         rng: &mut R,
@@ -314,14 +333,15 @@ impl ClientAuthPolicy for NoClientAuth {
     const MAX_FLIGHT_LEN: usize = 0;
 }
 
-impl<R: TryCryptoRng + ?Sized> ClientAuthSign<R> for NoClientAuth {
+impl<R: TryCryptoRng + ?Sized, H: Machine> ClientAuthSign<R, H> for NoClientAuth {
     // `#[inline]` so the unconditional `Err` propagates into
     // `finish_handshake_with_policy::<NoClientAuth>` and lets the optimizer
     // drop the second-flight scratch buffer + encrypt path — the no-auth
     // binary then links none of it.
     #[inline]
-    fn build_flight<'a, H: HkdfSha256>(
+    fn build_flight<'a>(
         &self,
+        _machine: &mut H,
         _cert_request_context: &[u8],
         _cert_request_sig_algs: &[u8],
         _rng: &mut R,
@@ -344,9 +364,10 @@ impl ClientAuthPolicy for DeclineClientAuth {
     const MAX_FLIGHT_LEN: usize = MAX_CLIENT_EMPTY_AUTH_FLIGHT;
 }
 
-impl<R: TryCryptoRng + ?Sized> ClientAuthSign<R> for DeclineClientAuth {
-    fn build_flight<'a, H: HkdfSha256>(
+impl<R: TryCryptoRng + ?Sized, H: Machine> ClientAuthSign<R, H> for DeclineClientAuth {
+    fn build_flight<'a>(
         &self,
+        machine: &mut H,
         cert_request_context: &[u8],
         _cert_request_sig_algs: &[u8],
         _rng: &mut R,
@@ -357,8 +378,8 @@ impl<R: TryCryptoRng + ?Sized> ClientAuthSign<R> for DeclineClientAuth {
         // An empty Certificate carries no CertificateVerify, so the server's
         // signature_algorithms don't apply.
         let cert_end = build_client_empty_certificate(cert_request_context, out)?.len();
-        transcript.update(&out[..cert_end]);
-        append_finished::<H>(c_hs_traffic_secret, transcript, out, cert_end)
+        transcript.update(machine, &out[..cert_end])?;
+        append_finished(machine, c_hs_traffic_secret, transcript, out, cert_end)
     }
 }
 
@@ -367,10 +388,11 @@ impl<R: TryCryptoRng + ?Sized> ClientAuthSign<R> for DeclineClientAuth {
 ///
 /// Generic over the signer. A concrete `&Signer` monomorphizes the flight path
 /// (LTO collapses it per binary, as with [`Clocked<T>`](crate::client::Clocked));
-/// a `&dyn ClientAuth<R>` keeps the erased form for one fixed connection RNG `R`.
+/// a `&dyn ClientAuth<R, H>` keeps the erased form for one fixed connection RNG
+/// `R` and machine `H`.
 pub struct WithClientAuth<'a, A: ?Sized>(pub &'a A);
 
-// Hand-written so an erased `dyn ClientAuth<R>` signer stays `Clone`/`Copy`: the
+// Hand-written so an erased `dyn ClientAuth<R, H>` signer stays `Clone`/`Copy`: the
 // field is `&'a A` (always `Copy`), whereas `#[derive]` would wrongly demand
 // `A: Copy`.
 impl<A: ?Sized> Clone for WithClientAuth<'_, A> {
@@ -386,11 +408,12 @@ impl<A: ?Sized> ClientAuthPolicy for WithClientAuth<'_, A> {
     const MAX_FLIGHT_LEN: usize = MAX_CLIENT_AUTH_FLIGHT;
 }
 
-impl<R: TryCryptoRng + ?Sized, A: ClientAuth<R> + ?Sized> ClientAuthSign<R>
+impl<R: TryCryptoRng + ?Sized, H: Machine, A: ClientAuth<R, H> + ?Sized> ClientAuthSign<R, H>
     for WithClientAuth<'_, A>
 {
-    fn build_flight<'a, H: HkdfSha256>(
+    fn build_flight<'a>(
         &self,
+        machine: &mut H,
         cert_request_context: &[u8],
         cert_request_sig_algs: &[u8],
         rng: &mut R,
@@ -408,31 +431,38 @@ impl<R: TryCryptoRng + ?Sized, A: ClientAuth<R> + ?Sized> ClientAuthSign<R>
         // transcript through it, and the Finished MAC covers through the CV.
         let cert_end =
             build_client_certificate(self.0.cert_der(), cert_request_context, out)?.len();
-        transcript.update(&out[..cert_end]);
-        let th_through_cert = transcript.snapshot()?;
+        transcript.update(machine, &out[..cert_end])?;
+        let th_through_cert = transcript.snapshot(machine)?;
         let cv_end = cert_end
-            + build_client_certificate_verify(self.0, &th_through_cert, rng, &mut out[cert_end..])?
-                .len();
-        transcript.update(&out[cert_end..cv_end]);
-        append_finished::<H>(c_hs_traffic_secret, transcript, out, cv_end)
+            + build_client_certificate_verify(
+                self.0,
+                machine,
+                &th_through_cert,
+                rng,
+                &mut out[cert_end..],
+            )?
+            .len();
+        transcript.update(machine, &out[cert_end..cv_end])?;
+        append_finished(machine, c_hs_traffic_secret, transcript, out, cv_end)
     }
 }
 
 /// Append the client `Finished` over the transcript-so-far and return the
 /// full coalesced second-flight plaintext.
-fn append_finished<'a, H: HkdfSha256>(
+fn append_finished<'a, H: Machine>(
+    machine: &mut H,
     c_hs_traffic_secret: &Secret,
     transcript: &mut TranscriptHash<H>,
     out: &'a mut [u8],
     head_end: usize,
 ) -> Result<&'a [u8], ClientAuthFlightError> {
-    let th = transcript.snapshot()?;
-    let finished = build_finished_plaintext::<H>(c_hs_traffic_secret, &th)?;
+    let th = transcript.snapshot(machine)?;
+    let finished = build_finished_plaintext(machine, c_hs_traffic_secret, &th)?;
     let fin_end = head_end + finished.len();
     out.get_mut(head_end..fin_end)
         .ok_or(ClientAuthFlightError::BufferTooSmall)?
         .copy_from_slice(&finished[..]);
-    transcript.update(&out[head_end..fin_end]);
+    transcript.update(machine, &out[head_end..fin_end])?;
     Ok(&out[..fin_end])
 }
 
@@ -580,9 +610,10 @@ mod tests {
 
         // Server offers only ecdsa_secp256r1_sha256 (0x0403): decline before
         // signing rather than emit a flight it would reject.
-        let mut t = TranscriptHash::<RustCrypto>::new();
+        let mut t = TranscriptHash::new(&mut RustCrypto).unwrap();
         assert_eq!(
-            policy.build_flight::<RustCrypto>(
+            policy.build_flight(
+                &mut RustCrypto,
                 &[],
                 &[0x04, 0x03],
                 &mut TestRng,
@@ -594,10 +625,11 @@ mod tests {
         );
 
         // Server offers ed25519 (0x0807): the check passes and a flight builds.
-        let mut t = TranscriptHash::<RustCrypto>::new();
+        let mut t = TranscriptHash::new(&mut RustCrypto).unwrap();
         assert!(
             policy
-                .build_flight::<RustCrypto>(
+                .build_flight(
+                    &mut RustCrypto,
                     &[],
                     &[0x08, 0x07],
                     &mut TestRng,
@@ -670,7 +702,8 @@ mod tests {
 
         let th = TranscriptDigest::new([0x42u8; 32]);
         let mut out = [0u8; 128];
-        let cv = build_client_certificate_verify(&auth, &th, &mut TestRng, &mut out).unwrap();
+        let cv =
+            build_client_certificate_verify(&auth, &mut (), &th, &mut TestRng, &mut out).unwrap();
 
         assert_eq!(cv[0], HS_CERTIFICATE_VERIFY);
         assert_eq!(read_u24(&cv[1..4]), cv.len() - 4);
@@ -702,7 +735,9 @@ mod tests {
         let mut out = [0u8; 128];
         // The hedged signer draws its nonce hedge + blinder from the rng, so a
         // failing rng must surface as an error, not a panic or a bad signature.
-        assert!(build_client_certificate_verify(&auth, &th, &mut ErrorRng, &mut out).is_err());
+        assert!(
+            build_client_certificate_verify(&auth, &mut (), &th, &mut ErrorRng, &mut out).is_err()
+        );
     }
 
     #[test]

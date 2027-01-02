@@ -14,15 +14,25 @@ use crate::newtype::tests::AeadKey32;
 use crate::newtype::{AeadIv, Secret, TranscriptDigest, ZeroBuf};
 use crate::server_flight::tests::extract_cert_der;
 use crate::server_flight::{FlightError, extract_chain};
+use crate::traits::CertView;
+#[cfg(all(feature = "ecdsa-certs", not(feature = "mlkem")))]
+use crate::traits::verify_provider::MaybeEcdsaBackend;
+#[cfg(all(feature = "rsa-certs", not(feature = "mlkem")))]
+use crate::traits::verify_provider::MaybeRsaBackend;
 #[cfg(all(feature = "ecdsa", not(feature = "mlkem")))]
-use crate::traits::verify_provider::{MaybeEcdsaBackend, WithoutP384};
+use crate::traits::verify_provider::WithoutP384;
+#[cfg(all(feature = "rsa-certs", not(feature = "rsa")))]
+use crate::traits::verify_provider::{Rsa, SigVerifierProvider};
 #[cfg(any(
     not(feature = "mlkem"),
     not(any(feature = "ecdsa", feature = "rsa", feature = "mldsa"))
 ))]
 use crate::traits::verify_provider::{VerifierBackend, WithoutEd25519};
-use crate::traits::{CertView, HkdfSha256};
+#[cfg(all(feature = "rsa-certs", not(feature = "rsa")))]
+use crate::traits::verify_strategy::RsaKeyMaterial;
 use embedded_io::SliceWriteError;
+#[cfg(feature = "jedisct")]
+use krabi_crypto_hal::Hkdf;
 
 impl ClientHelloOptions<'_> {
     /// Legacy default: no `record_size_limit`, no SNI, default suite list.
@@ -33,20 +43,22 @@ impl ClientHelloOptions<'_> {
             session_id: None,
             alpn: None,
             suites: SuiteList::Default,
+            omit_ecdsa_p256: false,
             omit_ecdsa_p384: false,
             omit_ed25519: false,
+            omit_rsa: false,
             #[cfg(feature = "mlkem")]
             mlkem_ek: None,
-            #[cfg(all(feature = "p256-kx", feature = "x25519-kx"))]
+            #[cfg(all(feature = "p256-group", feature = "x25519-group"))]
             p256_pub: Some(&FIXTURE_P256_PUB),
         }
     }
 }
 
 /// A valid secp256r1 SEC1 point (openssl-generated) for the P-256 key_share in
-/// tests that build a ClientHello under `p256-kx` (only as a *second* group —
+/// tests that build a ClientHello under `p256-group` (only as a *second* group —
 /// when P-256 is primary the writer takes `FIXTURE_PRIMARY_PUB` instead).
-#[cfg(all(feature = "p256-kx", feature = "x25519-kx"))]
+#[cfg(all(feature = "p256-group", feature = "x25519-group"))]
 const FIXTURE_P256_PUB: [u8; 65] = crate::hex_decode(
     "04fe1343c5e53259e920618e27d777fd12dee919ad865bb28facc228736a4d29d3\
      8e24b4f1108c86cc5a2367ebd5a858767bc5f1d637afc32d658e8f91432beedc",
@@ -57,7 +69,7 @@ const FIXTURE_RANDOM: [u8; 32] = [
     0xed, 0xe5, 0x7b, 0xa2, 0x43, 0x3a, 0xd5, 0xa3, 0x4d, 0x05, 0x50, 0x3a, 0xfe, 0x4f, 0xc2, 0x89,
     0xdf, 0xd9, 0xe9, 0x53, 0x57, 0xd8, 0x16, 0x36, 0x80, 0x24, 0xe7, 0x3f, 0xbf, 0xa6, 0xfa, 0xf5,
 ];
-#[cfg(feature = "x25519-kx")]
+#[cfg(feature = "x25519-group")]
 const FIXTURE_X25519_PUB: [u8; 32] = [
     0x82, 0x46, 0xe7, 0x35, 0x8f, 0x0a, 0xf7, 0xf3, 0x31, 0x7d, 0xca, 0xf6, 0x88, 0xd0, 0x34, 0xc9,
     0x5d, 0x5a, 0x2b, 0x54, 0xbf, 0x66, 0xc8, 0x95, 0x0e, 0xb8, 0x7a, 0x5f, 0x47, 0x93, 0x96, 0x0d,
@@ -66,9 +78,9 @@ const FIXTURE_X25519_PUB: [u8; 32] = [
 /// ClientHello writer: the 32-byte X25519 pub by default, or a placeholder
 /// 65-byte SEC1-tagged point in a P-256-primary build (the writer emits it
 /// verbatim; these tests don't do ECDH, so the point needn't be on-curve).
-#[cfg(feature = "x25519-kx")]
+#[cfg(feature = "x25519-group")]
 const FIXTURE_PRIMARY_PUB: [u8; 32] = FIXTURE_X25519_PUB;
-#[cfg(not(feature = "x25519-kx"))]
+#[cfg(not(feature = "x25519-group"))]
 const FIXTURE_PRIMARY_PUB: [u8; 65] = {
     let mut p = [0x11u8; 65];
     p[0] = 0x04;
@@ -116,16 +128,16 @@ fn write_into(buf: &mut [u8]) -> Result<&mut [u8], ClientHelloError<SliceWriteEr
 }
 
 // Byte-identity against the seed-0 Python fixture only holds when our CH
-// advertises ed25519 alone with AES-128-GCM only. With `feature = "rsa"`
+// advertises ed25519 alone with AES-128-GCM only. With `feature = "rsa-certs"`
 // we also advertise rsa_pss_rsae_sha256; with `feature = "chacha20"` we
 // also advertise CHACHA20_POLY1305_SHA256 — either changes the CH bytes.
 #[cfg(all(
-    not(feature = "rsa"),
+    not(feature = "rsa-certs"),
     not(feature = "chacha20"),
     not(feature = "mldsa"),
-    not(feature = "ecdsa"),
+    not(feature = "ecdsa-certs"),
     not(feature = "mlkem"),
-    not(feature = "p256-kx")
+    not(feature = "p256-group")
 ))]
 #[test]
 fn matches_python_fixture() {
@@ -147,10 +159,10 @@ fn matches_python_fixture() {
     assert_eq!(&buf[..n], &FIXTURE_CLIENT_HELLO);
 }
 
-/// P-256-primary build (`x25519-kx` off): the ClientHello must offer secp256r1
+/// P-256-primary build (`x25519-group` off): the ClientHello must offer secp256r1
 /// as the sole key-exchange group — no X25519 anywhere, a single 65-byte SEC1
 /// key_share — and still match the computed `CLIENT_HELLO_LEN`.
-#[cfg(all(feature = "p256-kx", not(feature = "x25519-kx")))]
+#[cfg(all(feature = "p256-group", not(feature = "x25519-group")))]
 #[test]
 fn p256_primary_client_hello_offers_only_secp256r1() {
     let mut buf = [0u8; 512];
@@ -184,10 +196,10 @@ fn p256_primary_client_hello_offers_only_secp256r1() {
 }
 
 #[cfg(all(
-    not(feature = "rsa"),
+    not(feature = "rsa-certs"),
     not(feature = "chacha20"),
     not(feature = "mldsa"),
-    not(feature = "ecdsa"),
+    not(feature = "ecdsa-certs"),
     not(feature = "mlkem")
 ))]
 #[test]
@@ -326,11 +338,13 @@ fn client_hello_len_with_agrees_with_legacy_for_default_opts() {
             session_id: None,
             alpn: None,
             suites: SuiteList::Default,
+            omit_ecdsa_p256: false,
             omit_ecdsa_p384: false,
             omit_ed25519: false,
+            omit_rsa: false,
             #[cfg(feature = "mlkem")]
             mlkem_ek: None,
-            #[cfg(all(feature = "p256-kx", feature = "x25519-kx"))]
+            #[cfg(all(feature = "p256-group", feature = "x25519-group"))]
             p256_pub: Some(&FIXTURE_P256_PUB),
         };
         assert_eq!(
@@ -394,17 +408,17 @@ fn client_hello_advertises_mldsa_schemes() {
 
     // The exact `supported_signature_algorithms` list in writer order:
     // ed25519, ecdsa_p256/p384 when enabled, rsa_pss when enabled, mldsa44/65/87.
-    #[cfg(all(feature = "ecdsa", feature = "rsa"))]
+    #[cfg(all(feature = "ecdsa-certs", feature = "rsa-certs"))]
     const SCHEMES: &[u8] = &[
         0x08, 0x07, 0x04, 0x03, 0x05, 0x03, 0x08, 0x04, 0x09, 0x04, 0x09, 0x05, 0x09, 0x06,
     ];
-    #[cfg(all(feature = "ecdsa", not(feature = "rsa")))]
+    #[cfg(all(feature = "ecdsa-certs", not(feature = "rsa-certs")))]
     const SCHEMES: &[u8] = &[
         0x08, 0x07, 0x04, 0x03, 0x05, 0x03, 0x09, 0x04, 0x09, 0x05, 0x09, 0x06,
     ];
-    #[cfg(all(not(feature = "ecdsa"), feature = "rsa"))]
+    #[cfg(all(not(feature = "ecdsa-certs"), feature = "rsa-certs"))]
     const SCHEMES: &[u8] = &[0x08, 0x07, 0x08, 0x04, 0x09, 0x04, 0x09, 0x05, 0x09, 0x06];
-    #[cfg(all(not(feature = "ecdsa"), not(feature = "rsa")))]
+    #[cfg(all(not(feature = "ecdsa-certs"), not(feature = "rsa-certs")))]
     const SCHEMES: &[u8] = &[0x08, 0x07, 0x09, 0x04, 0x09, 0x05, 0x09, 0x06];
     assert_eq!(SCHEMES.len(), 2 * SIG_SCHEME_COUNT as usize);
 
@@ -424,10 +438,10 @@ fn client_hello_advertises_mldsa_schemes() {
 
 #[cfg(any(
     all(
-        any(feature = "ecdsa", feature = "rsa", feature = "mldsa"),
+        any(feature = "ecdsa-certs", feature = "rsa-certs", feature = "mldsa"),
         not(feature = "mlkem")
     ),
-    all(feature = "dtls", any(feature = "ecdsa", feature = "rsa"))
+    all(feature = "dtls", any(feature = "ecdsa-certs", feature = "rsa-certs"))
 ))]
 pub(crate) type SigSchemes = heapless::Vec<u16, 8>;
 
@@ -436,10 +450,10 @@ pub(crate) type SigSchemes = heapless::Vec<u16, 8>;
 /// crate writes.
 #[cfg(any(
     all(
-        any(feature = "ecdsa", feature = "rsa", feature = "mldsa"),
+        any(feature = "ecdsa-certs", feature = "rsa-certs", feature = "mldsa"),
         not(feature = "mlkem")
     ),
-    all(feature = "dtls", any(feature = "ecdsa", feature = "rsa"))
+    all(feature = "dtls", any(feature = "ecdsa-certs", feature = "rsa-certs"))
 ))]
 pub(crate) fn offered_sig_schemes(client_hello: &[u8]) -> SigSchemes {
     const LEADING: [u16; 4] = [
@@ -468,7 +482,7 @@ pub(crate) fn offered_sig_schemes(client_hello: &[u8]) -> SigSchemes {
 }
 
 #[cfg(all(
-    any(feature = "ecdsa", feature = "rsa", feature = "mldsa"),
+    any(feature = "ecdsa-certs", feature = "rsa-certs", feature = "mldsa"),
     not(feature = "mlkem")
 ))]
 fn tls_sig_schemes(opts: &ClientHelloOptions<'_>) -> (usize, SigSchemes) {
@@ -484,7 +498,7 @@ fn tls_sig_schemes(opts: &ClientHelloOptions<'_>) -> (usize, SigSchemes) {
 /// The record, handshake and extensions-block lengths of a ClientHello
 /// record each cover exactly the bytes that follow them.
 #[cfg(all(
-    any(feature = "ecdsa", feature = "rsa", feature = "mldsa"),
+    any(feature = "ecdsa-certs", feature = "rsa-certs", feature = "mldsa"),
     not(feature = "mlkem")
 ))]
 fn assert_client_hello_lengths(record: &[u8]) {
@@ -520,12 +534,35 @@ fn client_hello_omits_p384_for_a_backend_without_it() {
         ]
     );
     let (without_len, without) = tls_sig_schemes(&ClientHelloOptions {
+        omit_ecdsa_p256: false,
         omit_ecdsa_p384: true,
         ..ClientHelloOptions::legacy()
     });
     assert_eq!(without_len, len - 2);
     assert_eq!(without[..2], all[..2]);
     assert_eq!(without[2..], all[3..]);
+}
+
+/// The built-in backend offers `ecdsa_secp256r1_sha256` only with its software
+/// verifier, and the ClientHello leaves out a P-256 scheme the backend does
+/// not offer.
+#[cfg(all(feature = "ecdsa-certs", not(feature = "mlkem")))]
+#[test]
+fn client_hello_omits_p256_for_a_backend_without_it() {
+    assert_eq!(
+        <RustCrypto as MaybeEcdsaBackend>::OFFERS_ECDSA_P256,
+        cfg!(feature = "ecdsa")
+    );
+
+    let (len, all) = tls_sig_schemes(&ClientHelloOptions::legacy());
+    let (without_len, without) = tls_sig_schemes(&ClientHelloOptions {
+        omit_ecdsa_p256: true,
+        ..ClientHelloOptions::legacy()
+    });
+    assert_eq!(all[1], SIG_SCHEME_ECDSA_P256);
+    assert_eq!(without_len, len - 2);
+    assert_eq!(without[..1], all[..1]);
+    assert_eq!(without[1..], all[2..]);
 }
 
 /// A backend without Ed25519 leaves its scheme out, and the message is two
@@ -544,6 +581,7 @@ fn client_hello_omits_ed25519_for_a_backend_without_it() {
     assert_eq!(all[0], SIG_SCHEME_ED25519);
     let (without_len, without) = tls_sig_schemes(&ClientHelloOptions {
         omit_ed25519: true,
+        omit_rsa: false,
         ..ClientHelloOptions::legacy()
     });
     assert_eq!(without_len, len - 2);
@@ -558,12 +596,14 @@ fn client_hello_offers_only_p256_of_the_three_for_a_p256_only_backend() {
     fn omitted<B: VerifierBackend>() -> ClientHelloOptions<'static> {
         ClientHelloOptions {
             omit_ed25519: !B::OFFERS_ED25519,
+            omit_rsa: !B::OFFERS_RSA,
+            omit_ecdsa_p256: !B::OFFERS_ECDSA_P256,
             omit_ecdsa_p384: !B::OFFERS_ECDSA_P384,
             ..ClientHelloOptions::legacy()
         }
     }
 
-    let (len, all) = tls_sig_schemes(&ClientHelloOptions::legacy());
+    let (len, all) = tls_sig_schemes(&omitted::<RustCrypto>());
     let (p256_len, p256) = tls_sig_schemes(&omitted::<WithoutP384<WithoutEd25519<RustCrypto>>>());
     assert_eq!(p256_len, len - 4);
     assert_eq!(p256[0], SIG_SCHEME_ECDSA_P256);
@@ -572,6 +612,38 @@ fn client_hello_offers_only_p256_of_the_three_for_a_p256_only_backend() {
         tls_sig_schemes(&omitted::<WithoutEd25519<WithoutP384<RustCrypto>>>()).1,
         p256
     );
+}
+
+/// The built-in backend offers `rsa_pss_rsae_sha256` only with its software
+/// verifier, and the ClientHello leaves out a scheme the backend does not
+/// offer.
+#[cfg(all(feature = "rsa-certs", not(feature = "mlkem")))]
+#[test]
+fn client_hello_omits_rsa_for_a_backend_without_it() {
+    assert_eq!(
+        <RustCrypto as MaybeRsaBackend>::OFFERS_RSA,
+        cfg!(feature = "rsa")
+    );
+
+    let (len, all) = tls_sig_schemes(&ClientHelloOptions::legacy());
+    let (without_len, without) = tls_sig_schemes(&ClientHelloOptions {
+        omit_rsa: true,
+        ..ClientHelloOptions::legacy()
+    });
+    assert!(all.contains(&SIG_SCHEME_RSA_PSS_RSAE_SHA256));
+    assert!(!without.contains(&SIG_SCHEME_RSA_PSS_RSAE_SHA256));
+    assert_eq!(without.len(), all.len() - 1);
+    assert_eq!(without_len, len - 2);
+}
+
+#[cfg(all(feature = "rsa-certs", not(feature = "rsa")))]
+#[test]
+fn the_built_in_backend_refuses_an_rsa_key_without_its_verifier() {
+    let key = RsaKeyMaterial {
+        modulus: &[0xff; 256],
+        exponent: 65537,
+    };
+    assert!(<RustCrypto as SigVerifierProvider<Rsa>>::prepare(key).is_err());
 }
 
 #[cfg(not(any(feature = "ecdsa", feature = "rsa", feature = "mldsa")))]
@@ -673,7 +745,7 @@ fn random_appears_at_correct_offset() {
     assert_eq!(&buf[11..11 + 32], &random);
 }
 
-#[cfg(all(not(feature = "mlkem"), not(feature = "p256-kx")))]
+#[cfg(all(not(feature = "mlkem"), not(feature = "p256-group")))]
 #[test]
 fn x25519_pub_appears_at_correct_offset() {
     let mut pub_key = [0u8; 32];
@@ -703,18 +775,18 @@ const FIXTURE_SERVER_HELLO: [u8; 95] = [
 ];
 const SH_CIPHER_SUITE_OFFSET: usize = 44;
 
-#[cfg(all(not(feature = "mlkem"), feature = "x25519-kx"))]
+#[cfg(all(not(feature = "mlkem"), feature = "x25519-group"))]
 const FIXTURE_SERVER_RANDOM: [u8; 32] = [
     0x64, 0x1c, 0x5b, 0xd9, 0x34, 0xab, 0xe1, 0xc5, 0x98, 0xa9, 0xc9, 0x61, 0xf7, 0xcb, 0x1e, 0x06,
     0x28, 0x0b, 0x4a, 0x5e, 0x88, 0x0c, 0x1c, 0x19, 0xd2, 0xfe, 0x9e, 0xef, 0x33, 0x48, 0x0c, 0xae,
 ];
-#[cfg(all(not(feature = "mlkem"), feature = "x25519-kx"))]
+#[cfg(all(not(feature = "mlkem"), feature = "x25519-group"))]
 const FIXTURE_SERVER_X25519: [u8; 32] = [
     0x60, 0x4d, 0x7a, 0x17, 0x18, 0x38, 0xbd, 0xa2, 0x15, 0xd2, 0xb5, 0x4a, 0x24, 0xfb, 0x7d, 0x3a,
     0x88, 0x8d, 0xa5, 0xac, 0x36, 0x72, 0x72, 0x6d, 0x20, 0x06, 0x44, 0x04, 0xf7, 0x06, 0xdb, 0x7e,
 ];
 
-#[cfg(all(not(feature = "mlkem"), feature = "x25519-kx"))]
+#[cfg(all(not(feature = "mlkem"), feature = "x25519-group"))]
 #[test]
 fn parses_python_fixture_server_hello() {
     let v = parse_server_hello(&FIXTURE_SERVER_HELLO).unwrap();
@@ -834,7 +906,7 @@ fn server_hello_with_session_id_echo(id_len: usize) -> Vec<u8> {
     out
 }
 
-#[cfg(all(not(feature = "mlkem"), feature = "x25519-kx"))]
+#[cfg(all(not(feature = "mlkem"), feature = "x25519-group"))]
 #[test]
 fn parse_surfaces_session_id_echo_up_to_32() {
     // The exact-match against what we sent is the caller's job now; the parser
@@ -886,7 +958,7 @@ fn oversize_alpn_name_rejected() {
     assert_eq!(err, ClientHelloError::AlpnNameLen);
 }
 
-#[cfg(all(not(feature = "mlkem"), feature = "x25519-kx"))]
+#[cfg(all(not(feature = "mlkem"), feature = "x25519-group"))]
 #[test]
 fn unknown_extension_rejected() {
     let mut buf = [0u8; FIXTURE_SERVER_HELLO.len() + 7];
@@ -902,7 +974,7 @@ fn unknown_extension_rejected() {
     );
 }
 
-#[cfg(all(not(feature = "mlkem"), feature = "x25519-kx"))]
+#[cfg(all(not(feature = "mlkem"), feature = "x25519-group"))]
 #[test]
 fn duplicate_extension_rejected() {
     let mut buf = [0u8; FIXTURE_SERVER_HELLO.len() + 6];
@@ -961,15 +1033,19 @@ const FIXTURE_HANDSHAKE_SECRET_BYTES: [u8; 32] = [
 #[test]
 fn rfc8448_early_secret() {
     let zeros = [0u8; 32];
-    let prk = Secret::new(RustCrypto::extract(&zeros, &zeros).unwrap());
+    let prk = Secret::new(crate::hkdf::extract(&mut RustCrypto, &zeros, &zeros).unwrap());
     assert_eq!(prk.as_bytes(), &RFC8448_EARLY_SECRET_BYTES);
 }
 
 #[test]
 fn rfc8448_derived_from_early() {
-    let derived =
-        derive_secret::<RustCrypto>(&make_rfc8448_early_secret(), b"derived", &EMPTY_SHA256)
-            .unwrap();
+    let derived = derive_secret(
+        &mut RustCrypto,
+        &make_rfc8448_early_secret(),
+        b"derived",
+        &EMPTY_SHA256,
+    )
+    .unwrap();
     assert_eq!(derived.as_bytes(), &RFC8448_DERIVED_FROM_EARLY_BYTES);
 }
 
@@ -979,22 +1055,28 @@ fn hkdf_expand_label_rejects_oversized_public_inputs() {
     let mut out = [0u8; 32];
     let long = [0u8; 256];
     assert_eq!(
-        hkdf_expand_label::<RustCrypto>(&secret, &long, &[], &mut out),
+        hkdf_expand_label(&mut RustCrypto, &secret, &long, &[], &mut out),
         Err(HkdfLabelError::LabelTooLong)
     );
     assert_eq!(
-        hkdf_expand_label::<RustCrypto>(&secret, b"ok", &long, &mut out),
+        hkdf_expand_label(&mut RustCrypto, &secret, b"ok", &long, &mut out),
         Err(HkdfLabelError::ContextTooLong)
     );
     let too_big_for_scratch = [0u8; 58];
     assert_eq!(
-        hkdf_expand_label::<RustCrypto>(&secret, &too_big_for_scratch, &[], &mut out),
+        hkdf_expand_label(
+            &mut RustCrypto,
+            &secret,
+            &too_big_for_scratch,
+            &[],
+            &mut out
+        ),
         Err(HkdfLabelError::EncodedTooLong)
     );
     // out.len() > 255 * 32: backend rejects → Expand variant.
     let mut huge_out = vec![0u8; 8200];
     assert_eq!(
-        hkdf_expand_label::<RustCrypto>(&secret, b"ok", b"", &mut huge_out),
+        hkdf_expand_label(&mut RustCrypto, &secret, b"ok", b"", &mut huge_out),
         Err(HkdfLabelError::Expand(
             traits::HkdfExpandError::OutputTooLong
         ))
@@ -1003,10 +1085,16 @@ fn hkdf_expand_label_rejects_oversized_public_inputs() {
 
 #[test]
 fn fixture_handshake_secret() {
-    let derived =
-        derive_secret::<RustCrypto>(&make_rfc8448_early_secret(), b"derived", &EMPTY_SHA256)
-            .unwrap();
-    let hs = Secret::new(RustCrypto::extract(derived.as_bytes(), &FIXTURE_DHE).unwrap());
+    let derived = derive_secret(
+        &mut RustCrypto,
+        &make_rfc8448_early_secret(),
+        b"derived",
+        &EMPTY_SHA256,
+    )
+    .unwrap();
+    let hs = Secret::new(
+        crate::hkdf::extract(&mut RustCrypto, derived.as_bytes(), &FIXTURE_DHE).unwrap(),
+    );
     assert_eq!(hs.as_bytes(), &FIXTURE_HANDSHAKE_SECRET_BYTES);
 }
 
@@ -1041,26 +1129,33 @@ const FIXTURE_C_HS_TRAFFIC_SECRET_BYTES: [u8; 32] = [
 
 #[test]
 fn transcript_update_record_rejects_too_short() {
-    let mut t = TranscriptHash::<RustCrypto>::new();
+    let mut t = TranscriptHash::new(&mut RustCrypto).unwrap();
     // < 5 bytes can't even hold a TLS record header.
     assert_eq!(
-        t.update_record(&[0x16, 0x03, 0x03]),
+        t.update_record(&mut RustCrypto, &[0x16, 0x03, 0x03]),
         Err(TranscriptError::RecordTooShort)
     );
-    assert_eq!(t.update_record(&[]), Err(TranscriptError::RecordTooShort));
+    assert_eq!(
+        t.update_record(&mut RustCrypto, &[]),
+        Err(TranscriptError::RecordTooShort)
+    );
 }
 
 #[test]
 fn transcript_update_record_strips_5_byte_header() {
-    let mut a = TranscriptHash::<RustCrypto>::new();
-    a.update_record(&FIXTURE_CLIENT_HELLO).unwrap();
-    a.update_record(&FIXTURE_SERVER_HELLO).unwrap();
+    let mut a = TranscriptHash::new(&mut RustCrypto).unwrap();
+    a.update_record(&mut RustCrypto, &FIXTURE_CLIENT_HELLO)
+        .unwrap();
+    a.update_record(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
+        .unwrap();
 
-    let mut b = TranscriptHash::<RustCrypto>::new();
-    b.update(&FIXTURE_CLIENT_HELLO[5..]);
-    b.update(&FIXTURE_SERVER_HELLO[5..]);
+    let mut b = TranscriptHash::new(&mut RustCrypto).unwrap();
+    b.update(&mut RustCrypto, &FIXTURE_CLIENT_HELLO[5..])
+        .unwrap();
+    b.update(&mut RustCrypto, &FIXTURE_SERVER_HELLO[5..])
+        .unwrap();
 
-    assert_eq!(a.snapshot(), b.snapshot());
+    assert_eq!(a.snapshot(&mut RustCrypto), b.snapshot(&mut RustCrypto));
 }
 
 #[test]
@@ -1077,15 +1172,15 @@ fn transcript_update_record_honors_declared_length() {
     record_plus_tail[5..9].copy_from_slice(b"abcd");
     record_plus_tail[9] = 0xFF;
 
-    let mut a = TranscriptHash::<RustCrypto>::new();
-    a.update_record(&record_plus_tail).unwrap();
+    let mut a = TranscriptHash::new(&mut RustCrypto).unwrap();
+    a.update_record(&mut RustCrypto, &record_plus_tail).unwrap();
 
-    let mut b = TranscriptHash::<RustCrypto>::new();
-    b.update(b"abcd");
+    let mut b = TranscriptHash::new(&mut RustCrypto).unwrap();
+    b.update(&mut RustCrypto, b"abcd").unwrap();
 
     assert_eq!(
-        a.snapshot(),
-        b.snapshot(),
+        a.snapshot(&mut RustCrypto),
+        b.snapshot(&mut RustCrypto),
         "trailing 0xFF must NOT be hashed"
     );
 }
@@ -1096,9 +1191,9 @@ fn transcript_update_record_rejects_short_body() {
     record[0] = consts::CT_HANDSHAKE;
     record[1..3].copy_from_slice(&consts::LEGACY_VERSION.to_be_bytes());
     record[3..5].copy_from_slice(&100u16.to_be_bytes());
-    let mut t = TranscriptHash::<RustCrypto>::new();
+    let mut t = TranscriptHash::new(&mut RustCrypto).unwrap();
     assert_eq!(
-        t.update_record(&record),
+        t.update_record(&mut RustCrypto, &record),
         Err(TranscriptError::RecordTooShort)
     );
 }
@@ -1107,10 +1202,15 @@ fn transcript_update_record_rejects_short_body() {
 fn fixture_transcript_hash_ch_sh() {
     // TranscriptHash strips the 5-byte TLS record header internally and
     // hashes the handshake-message body — RFC 8446 §4.4.1.
-    let mut t = TranscriptHash::<RustCrypto>::new();
-    t.update_record(&FIXTURE_CLIENT_HELLO).unwrap();
-    t.update_record(&FIXTURE_SERVER_HELLO).unwrap();
-    assert_eq!(t.snapshot().unwrap(), FIXTURE_TRANSCRIPT_HASH_CH_SH);
+    let mut t = TranscriptHash::new(&mut RustCrypto).unwrap();
+    t.update_record(&mut RustCrypto, &FIXTURE_CLIENT_HELLO)
+        .unwrap();
+    t.update_record(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
+        .unwrap();
+    assert_eq!(
+        t.snapshot(&mut RustCrypto).unwrap(),
+        FIXTURE_TRANSCRIPT_HASH_CH_SH
+    );
 }
 
 #[test]
@@ -1132,15 +1232,17 @@ fn fixture_s_hs_traffic_secret_full_chain() {
         &FIXTURE_SERVER_X25519_PUB_2,
     )
     .expect("x25519 infallible on >=256-bit carrier");
-    let hs = handshake_secret::<RustCrypto>(&dhe).unwrap();
+    let hs = handshake_secret(&mut RustCrypto, &dhe).unwrap();
     assert_eq!(hs.as_bytes(), &FIXTURE_HANDSHAKE_SECRET_BYTES);
     let th = {
-        let mut t = TranscriptHash::<RustCrypto>::new();
-        t.update_record(&FIXTURE_CLIENT_HELLO).unwrap();
-        t.update_record(&FIXTURE_SERVER_HELLO).unwrap();
-        t.snapshot().unwrap()
+        let mut t = TranscriptHash::new(&mut RustCrypto).unwrap();
+        t.update_record(&mut RustCrypto, &FIXTURE_CLIENT_HELLO)
+            .unwrap();
+        t.update_record(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
+            .unwrap();
+        t.snapshot(&mut RustCrypto).unwrap()
     };
-    let (c_ts, s_ts) = handshake_traffic_secrets::<RustCrypto>(&hs, &th).unwrap();
+    let (c_ts, s_ts) = handshake_traffic_secrets(&mut RustCrypto, &hs, &th).unwrap();
     assert_eq!(c_ts.as_bytes(), &FIXTURE_C_HS_TRAFFIC_SECRET_BYTES);
     assert_eq!(s_ts.as_bytes(), &FIXTURE_S_HS_TRAFFIC_SECRET_BYTES);
 }
@@ -1157,7 +1259,8 @@ const FIXTURE_S_HS_IV_BYTES: [u8; 12] = [
 
 #[test]
 fn fixture_traffic_keys_match() {
-    let (k, iv) = traffic_keys::<RustCrypto, 16>(&make_fixture_s_hs_traffic_secret()).unwrap();
+    let (k, iv) =
+        traffic_keys::<_, 16>(&mut RustCrypto, &make_fixture_s_hs_traffic_secret()).unwrap();
     let key = AeadKey::new(k);
     assert_eq!(key.as_bytes(), &FIXTURE_S_HS_KEY_BYTES);
     assert_eq!(iv.as_bytes(), &FIXTURE_S_HS_IV_BYTES);
@@ -1203,8 +1306,8 @@ fn jedisct_matches_rustcrypto() {
     // HKDF is fully spec-determined, so both backends must produce identical
     // outputs on the same inputs. Easy parity property-style test.
     for ikm in &[&[0u8; 32][..], b"abc"[..].as_ref(), &FIXTURE_DHE[..]] {
-        let rc = RustCrypto::extract(&[0u8; 32], ikm).unwrap();
-        let jd = JedisctCrypto::extract(&[0u8; 32], ikm).unwrap();
+        let rc = crate::hkdf::extract(&mut RustCrypto, &[0u8; 32], ikm).unwrap();
+        let jd = crate::hkdf::extract(&mut JedisctCrypto, &[0u8; 32], ikm).unwrap();
         assert_eq!(&*rc, &*jd, "extract diverged for ikm len={}", ikm.len());
     }
     // Mid-length expand.
@@ -1212,8 +1315,8 @@ fn jedisct_matches_rustcrypto() {
     for out_len in [16usize, 32, 48] {
         let mut rc = [0u8; 48];
         let mut jd = [0u8; 48];
-        RustCrypto::expand(&prk, b"test info", &mut rc[..out_len]).unwrap();
-        JedisctCrypto::expand(&prk, b"test info", &mut jd[..out_len]).unwrap();
+        Hkdf::expand(&mut RustCrypto, &prk, b"test info", &mut rc[..out_len]).unwrap();
+        Hkdf::expand(&mut JedisctCrypto, &prk, b"test info", &mut jd[..out_len]).unwrap();
         assert_eq!(rc, jd, "expand diverged at len={out_len}");
     }
     // Full TLS 1.3 chain through to s_hs_traffic_secret must match.
@@ -1223,18 +1326,47 @@ fn jedisct_matches_rustcrypto() {
         &FIXTURE_SERVER_X25519_PUB_2,
     )
     .expect("x25519 infallible on >=256-bit carrier");
-    let rc_hs = handshake_secret::<RustCrypto>(&dhe).unwrap();
-    let jd_hs = handshake_secret::<JedisctCrypto>(&dhe).unwrap();
+    let rc_hs = handshake_secret(&mut RustCrypto, &dhe).unwrap();
+    let jd_hs = handshake_secret(&mut JedisctCrypto, &dhe).unwrap();
     assert_eq!(rc_hs, jd_hs);
     let th = {
-        let mut t = TranscriptHash::<RustCrypto>::new();
-        t.update_record(&FIXTURE_CLIENT_HELLO).unwrap();
-        t.update_record(&FIXTURE_SERVER_HELLO).unwrap();
-        t.snapshot().unwrap()
+        let mut t = TranscriptHash::new(&mut RustCrypto).unwrap();
+        t.update_record(&mut RustCrypto, &FIXTURE_CLIENT_HELLO)
+            .unwrap();
+        t.update_record(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
+            .unwrap();
+        t.snapshot(&mut RustCrypto).unwrap()
     };
-    let rc_ts = handshake_traffic_secrets::<RustCrypto>(&rc_hs, &th).unwrap();
-    let jd_ts = handshake_traffic_secrets::<JedisctCrypto>(&jd_hs, &th).unwrap();
+    let jd_th = {
+        let mut t = TranscriptHash::new(&mut JedisctCrypto).unwrap();
+        t.update_record(&mut JedisctCrypto, &FIXTURE_CLIENT_HELLO)
+            .unwrap();
+        let after_client_hello = t.snapshot(&mut JedisctCrypto).unwrap();
+        t.update_record(&mut JedisctCrypto, &FIXTURE_SERVER_HELLO)
+            .unwrap();
+        assert_ne!(after_client_hello, t.snapshot(&mut JedisctCrypto).unwrap());
+        t.finish(&mut JedisctCrypto).unwrap()
+    };
+    assert_eq!(th, jd_th);
+    let rc_ts = handshake_traffic_secrets(&mut RustCrypto, &rc_hs, &th).unwrap();
+    let jd_ts = handshake_traffic_secrets(&mut JedisctCrypto, &jd_hs, &th).unwrap();
     assert_eq!(rc_ts, jd_ts);
+}
+
+#[cfg(feature = "jedisct")]
+#[test]
+fn jedisct_refuses_an_expand_its_crate_would_panic_on() {
+    const MOST: usize = 254 * 32;
+    let prk = [0x42; 32];
+    let mut out = [0u8; MOST + 1];
+    assert_eq!(
+        Hkdf::expand(&mut JedisctCrypto, &prk, b"info", &mut out),
+        Err(krabi_crypto_hal::ErrorKind::Length)
+    );
+    Hkdf::expand(&mut JedisctCrypto, &prk, b"info", &mut out[..MOST]).unwrap();
+    let mut rc = [0u8; MOST];
+    Hkdf::expand(&mut RustCrypto, &prk, b"info", &mut rc).unwrap();
+    assert_eq!(out[..MOST], rc);
 }
 
 #[test]
@@ -1515,7 +1647,7 @@ mod cipher_aes {
         }
     }
 
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "rsa-certs")]
     impl SigVerifierProvider<crate::traits::verify_provider::Rsa> for AlwaysReject {
         type Verifier =
             <RustCrypto as SigVerifierProvider<crate::traits::verify_provider::Rsa>>::Verifier;
@@ -1528,7 +1660,7 @@ mod cipher_aes {
         }
     }
 
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "ecdsa-certs")]
     impl SigVerifierProvider<crate::traits::verify_provider::EcdsaP256> for AlwaysReject {
         type Verifier = <RustCrypto as SigVerifierProvider<
             crate::traits::verify_provider::EcdsaP256,
@@ -1540,7 +1672,7 @@ mod cipher_aes {
         }
     }
 
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "ecdsa-certs")]
     impl SigVerifierProvider<crate::traits::verify_provider::EcdsaP384> for AlwaysReject {
         type Verifier = <RustCrypto as SigVerifierProvider<
             crate::traits::verify_provider::EcdsaP384,
@@ -1582,11 +1714,20 @@ mod cipher_aes {
         let certs = [cert_der];
         let chain = || CertChainView { certs: &certs };
         let mut slot = None;
-        assert!(VerifyStrategy::<RustCrypto>::verify_chain(&strategy, chain(), &mut slot).is_ok());
+        assert!(
+            VerifyStrategy::<RustCrypto>::verify_chain(
+                &strategy,
+                &mut RustCrypto,
+                chain(),
+                &mut slot
+            )
+            .is_ok()
+        );
         let mut slot = None;
         assert!(
             VerifyStrategy::<WithoutEd25519<RustCrypto>>::verify_chain(
                 &strategy,
+                &mut RustCrypto,
                 chain(),
                 &mut slot
             )
@@ -1763,10 +1904,15 @@ mod cipher_aes {
         )
         .unwrap();
         let (content, _) = split_inner_plaintext(pt).unwrap();
-        let mut transcript = TranscriptHash::<RustCrypto>::new();
-        transcript.update_record(&FIXTURE_CLIENT_HELLO).unwrap();
-        transcript.update_record(&FIXTURE_SERVER_HELLO).unwrap();
-        verify_server_flight::<RustCrypto, RustCrypto>(
+        let mut transcript = TranscriptHash::new(&mut RustCrypto).unwrap();
+        transcript
+            .update_record(&mut RustCrypto, &FIXTURE_CLIENT_HELLO)
+            .unwrap();
+        transcript
+            .update_record(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
+            .unwrap();
+        verify_server_flight::<_, RustCrypto>(
+            &mut RustCrypto,
             &mut transcript,
             content,
             &make_fixture_s_hs_traffic_secret(),
@@ -1774,12 +1920,15 @@ mod cipher_aes {
             &fixture_leaf_ed25519(),
         )
         .unwrap();
-        let ms = master_secret::<RustCrypto>(&make_fixture_handshake_secret()).unwrap();
-        let (c_ap_ts, s_ap_ts) =
-            application_traffic_secrets::<RustCrypto>(&ms, &transcript.snapshot().unwrap())
-                .unwrap();
+        let ms = master_secret(&mut RustCrypto, &make_fixture_handshake_secret()).unwrap();
+        let (c_ap_ts, s_ap_ts) = application_traffic_secrets(
+            &mut RustCrypto,
+            &ms,
+            &transcript.snapshot(&mut RustCrypto).unwrap(),
+        )
+        .unwrap();
         let aes_keys = |secret: &Secret| {
-            let (k, iv) = traffic_keys::<RustCrypto, 16>(secret).unwrap();
+            let (k, iv) = traffic_keys::<_, 16>(&mut RustCrypto, secret).unwrap();
             (AeadKey::new(k), iv)
         };
         (aes_keys(&c_ap_ts), aes_keys(&s_ap_ts))
@@ -1825,15 +1974,17 @@ mod cipher_aes {
                 &FIXTURE_SERVER_X25519_PUB_2,
             )
             .expect("x25519 infallible on >=256-bit carrier");
-            let hs = handshake_secret::<RustCrypto>(&dhe).unwrap();
+            let hs = handshake_secret(&mut RustCrypto, &dhe).unwrap();
             let th = {
-                let mut t = TranscriptHash::<RustCrypto>::new();
-                t.update_record(&FIXTURE_CLIENT_HELLO).unwrap();
-                t.update_record(&FIXTURE_SERVER_HELLO).unwrap();
-                t.snapshot().unwrap()
+                let mut t = TranscriptHash::new(&mut RustCrypto).unwrap();
+                t.update_record(&mut RustCrypto, &FIXTURE_CLIENT_HELLO)
+                    .unwrap();
+                t.update_record(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
+                    .unwrap();
+                t.snapshot(&mut RustCrypto).unwrap()
             };
-            let (_c_ts, s_ts) = handshake_traffic_secrets::<RustCrypto>(&hs, &th).unwrap();
-            let (k, iv) = traffic_keys::<RustCrypto, 16>(&s_ts).unwrap();
+            let (_c_ts, s_ts) = handshake_traffic_secrets(&mut RustCrypto, &hs, &th).unwrap();
+            let (k, iv) = traffic_keys::<_, 16>(&mut RustCrypto, &s_ts).unwrap();
             let key = AeadKey::new(k);
 
             let mut buf = [0u8; 400];
@@ -1878,7 +2029,7 @@ mod cipher_aes {
             ];
             match cert_view {
                 CertView::Ed25519 { pubkey, .. } => assert_eq!(pubkey, &EXPECTED_SERVER_ID_PUB),
-                #[cfg(any(feature = "rsa", feature = "mldsa", feature = "ecdsa"))]
+                #[cfg(any(feature = "rsa-certs", feature = "mldsa", feature = "ecdsa-certs"))]
                 _ => panic!("fixture cert is Ed25519"),
             }
 
@@ -1886,15 +2037,20 @@ mod cipher_aes {
                 verify_self_signed_cert::<DerCert, RustCrypto>(cert_der).expect("cert self-sig");
             let pk = match view {
                 CertView::Ed25519 { pubkey, .. } => *pubkey,
-                #[cfg(any(feature = "rsa", feature = "mldsa", feature = "ecdsa"))]
+                #[cfg(any(feature = "rsa-certs", feature = "mldsa", feature = "ecdsa-certs"))]
                 _ => panic!("fixture cert is Ed25519"),
             };
             assert_eq!(pk, EXPECTED_SERVER_ID_PUB);
 
-            let mut transcript = TranscriptHash::<RustCrypto>::new();
-            transcript.update_record(&FIXTURE_CLIENT_HELLO).unwrap();
-            transcript.update_record(&FIXTURE_SERVER_HELLO).unwrap();
-            let result = verify_server_flight::<RustCrypto, RustCrypto>(
+            let mut transcript = TranscriptHash::new(&mut RustCrypto).unwrap();
+            transcript
+                .update_record(&mut RustCrypto, &FIXTURE_CLIENT_HELLO)
+                .unwrap();
+            transcript
+                .update_record(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
+                .unwrap();
+            let result = verify_server_flight::<_, RustCrypto>(
+                &mut RustCrypto,
                 &mut transcript,
                 content,
                 &make_fixture_s_hs_traffic_secret(),
@@ -1926,10 +2082,15 @@ mod cipher_aes {
             )
             .unwrap();
             let (content, _) = split_inner_plaintext(pt).unwrap();
-            let mut transcript = TranscriptHash::<RustCrypto>::new();
-            transcript.update_record(&FIXTURE_CLIENT_HELLO).unwrap();
-            transcript.update_record(&FIXTURE_SERVER_HELLO).unwrap();
-            let err = verify_server_flight::<RustCrypto, AlwaysReject>(
+            let mut transcript = TranscriptHash::new(&mut RustCrypto).unwrap();
+            transcript
+                .update_record(&mut RustCrypto, &FIXTURE_CLIENT_HELLO)
+                .unwrap();
+            transcript
+                .update_record(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
+                .unwrap();
+            let err = verify_server_flight::<_, AlwaysReject>(
+                &mut RustCrypto,
                 &mut transcript,
                 content,
                 &make_fixture_s_hs_traffic_secret(),
@@ -1960,10 +2121,15 @@ mod cipher_aes {
             let last = content.len() - 1;
             tampered[last] ^= 0xFF;
 
-            let mut transcript = TranscriptHash::<RustCrypto>::new();
-            transcript.update_record(&FIXTURE_CLIENT_HELLO).unwrap();
-            transcript.update_record(&FIXTURE_SERVER_HELLO).unwrap();
-            let err = verify_server_flight::<RustCrypto, RustCrypto>(
+            let mut transcript = TranscriptHash::new(&mut RustCrypto).unwrap();
+            transcript
+                .update_record(&mut RustCrypto, &FIXTURE_CLIENT_HELLO)
+                .unwrap();
+            transcript
+                .update_record(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
+                .unwrap();
+            let err = verify_server_flight::<_, RustCrypto>(
+                &mut RustCrypto,
                 &mut transcript,
                 &tampered[..content.len()],
                 &make_fixture_s_hs_traffic_secret(),
@@ -2037,10 +2203,15 @@ mod cipher_aes {
             )
             .unwrap();
             let (content, _ct) = split_inner_plaintext(pt).unwrap();
-            let mut transcript = TranscriptHash::<RustCrypto>::new();
-            transcript.update_record(&FIXTURE_CLIENT_HELLO).unwrap();
-            transcript.update_record(&FIXTURE_SERVER_HELLO).unwrap();
-            verify_server_flight::<RustCrypto, RustCrypto>(
+            let mut transcript = TranscriptHash::new(&mut RustCrypto).unwrap();
+            transcript
+                .update_record(&mut RustCrypto, &FIXTURE_CLIENT_HELLO)
+                .unwrap();
+            transcript
+                .update_record(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
+                .unwrap();
+            verify_server_flight::<_, RustCrypto>(
+                &mut RustCrypto,
                 &mut transcript,
                 content,
                 &make_fixture_s_hs_traffic_secret(),
@@ -2050,9 +2221,10 @@ mod cipher_aes {
             .unwrap();
 
             let mut out = [0u8; 64];
-            let record = RecordKeys::<Aes128GcmSha256>::build_client_finished::<RustCrypto>(
+            let record = RecordKeys::<Aes128GcmSha256>::build_client_finished(
+                &mut RustCrypto,
                 &make_fixture_c_hs_traffic_secret(),
-                &transcript.snapshot().unwrap(),
+                &transcript.snapshot(&mut RustCrypto).unwrap(),
                 0,
                 &mut out,
             )
@@ -2063,7 +2235,7 @@ mod cipher_aes {
 
         #[test]
         fn fixture_application_traffic_secrets_match() {
-            let ms = master_secret::<RustCrypto>(&make_fixture_handshake_secret()).unwrap();
+            let ms = master_secret(&mut RustCrypto, &make_fixture_handshake_secret()).unwrap();
             // App secrets are keyed on the transcript hash through *server* Finished.
             let key = make_fixture_s_hs_key();
             let iv = make_fixture_s_hs_iv();
@@ -2077,10 +2249,15 @@ mod cipher_aes {
             )
             .unwrap();
             let (content, _) = split_inner_plaintext(pt).unwrap();
-            let mut transcript = TranscriptHash::<RustCrypto>::new();
-            transcript.update_record(&FIXTURE_CLIENT_HELLO).unwrap();
-            transcript.update_record(&FIXTURE_SERVER_HELLO).unwrap();
-            verify_server_flight::<RustCrypto, RustCrypto>(
+            let mut transcript = TranscriptHash::new(&mut RustCrypto).unwrap();
+            transcript
+                .update_record(&mut RustCrypto, &FIXTURE_CLIENT_HELLO)
+                .unwrap();
+            transcript
+                .update_record(&mut RustCrypto, &FIXTURE_SERVER_HELLO)
+                .unwrap();
+            verify_server_flight::<_, RustCrypto>(
+                &mut RustCrypto,
                 &mut transcript,
                 content,
                 &make_fixture_s_hs_traffic_secret(),
@@ -2089,9 +2266,12 @@ mod cipher_aes {
             )
             .unwrap();
 
-            let (c_ap, s_ap) =
-                application_traffic_secrets::<RustCrypto>(&ms, &transcript.snapshot().unwrap())
-                    .unwrap();
+            let (c_ap, s_ap) = application_traffic_secrets(
+                &mut RustCrypto,
+                &ms,
+                &transcript.snapshot(&mut RustCrypto).unwrap(),
+            )
+            .unwrap();
 
             // From tls_fixture/state/client.json `c_ap_ts` / `s_ap_ts` at seed 0.
             const FIXTURE_C_AP_BYTES: [u8; 32] = [
@@ -2146,42 +2326,16 @@ mod cipher_aes {
     #[cfg(all(feature = "rsa", not(feature = "rsa_pss_only")))]
     mod rsa_tests {
         use super::*;
-
-        /// Seeded xorshift64 test RNG. The PSS salt AND the RSA base blind draw
-        /// from it — the blind's coprimality retry redraws, so the stream must
-        /// advance (a constant fill would loop on a non-coprime `r`). Distinct
-        /// seeds give distinct salts/blinds → distinct signatures. Not a CSPRNG.
-        struct XorRng(u64);
-        impl XorRng {
-            fn seeded(seed: u8) -> Self {
-                Self(0xdead_beef_0000_0000 | u64::from(seed).wrapping_add(1))
-            }
-            fn step(&mut self) -> u64 {
-                let mut x = self.0;
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                self.0 = x;
-                x
-            }
-        }
-        impl rand_core::TryRng for XorRng {
-            type Error = core::convert::Infallible;
-            fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-                Ok(self.step() as u32)
-            }
-            fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-                Ok(self.step())
-            }
-            fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
-                for chunk in dst.chunks_mut(8) {
-                    let b = self.step().to_le_bytes();
-                    chunk.copy_from_slice(&b[..chunk.len()]);
-                }
-                Ok(())
-            }
-        }
-        impl rand_core::TryCryptoRng for XorRng {}
+        #[cfg(all(
+            feature = "rsa-crypto-hal",
+            any(feature = "rsa-1024", feature = "rsa-3072", feature = "rsa-4096")
+        ))]
+        use crate::backends::crypto_hal_rsa::tests::verifies_pss;
+        use crate::tests::rsa_key::{CLIENT_D, CLIENT_E, CLIENT_N, XorRng};
+        #[cfg(feature = "rsa-3072")]
+        use crate::tests::rsa_key::{KAT_3072_MSG, KAT_3072_N, KAT_3072_SIG};
+        #[cfg(feature = "rsa-4096")]
+        use crate::tests::rsa_key::{KAT_4096_MSG, KAT_4096_N, KAT_4096_SIG};
 
         /// Test RNG whose every draw fails, to exercise the fallible sign path:
         /// the PSS salt and base blind both come from the RNG, so a failure must
@@ -2241,7 +2395,7 @@ mod cipher_aes {
         /// plaintext. Fails fast on a truncated or under-consumed fixture.
         fn decrypt_rsa_flight() -> Vec<u8> {
             let s_hs_ts = s_hs_traffic_secret();
-            let (k, iv) = traffic_keys::<RustCrypto, 16>(&s_hs_ts).expect("traffic_keys");
+            let (k, iv) = traffic_keys::<_, 16>(&mut RustCrypto, &s_hs_ts).expect("traffic_keys");
             let key = AeadKey::new(k);
             let mut flight = Vec::new();
             let mut remaining = &FIXTURE_RSA_PACKET_3[..];
@@ -2300,10 +2454,15 @@ mod cipher_aes {
                     _ => panic!("fixture is RSA"),
                 };
 
-            let mut transcript = TranscriptHash::<RustCrypto>::new();
-            transcript.update_record(&FIXTURE_RSA_CLIENT_HELLO).unwrap();
-            transcript.update_record(&FIXTURE_RSA_SERVER_HELLO).unwrap();
-            verify_server_flight::<RustCrypto, RustCrypto>(
+            let mut transcript = TranscriptHash::new(&mut RustCrypto).unwrap();
+            transcript
+                .update_record(&mut RustCrypto, &FIXTURE_RSA_CLIENT_HELLO)
+                .unwrap();
+            transcript
+                .update_record(&mut RustCrypto, &FIXTURE_RSA_SERVER_HELLO)
+                .unwrap();
+            verify_server_flight::<_, RustCrypto>(
+                &mut RustCrypto,
                 &mut transcript,
                 content,
                 &s_hs_ts,
@@ -2457,30 +2616,6 @@ mod cipher_aes {
             }
         }
 
-        /// Throwaway RSA-2048 keypair (`openssl genpkey`) — a test vector,
-        /// not a real credential.
-        const CLIENT_N: [u8; 256] = crate::hex_decode(
-            "a2906830b167480a497efc6bbbe503a038fe4778e6e04f09f2e2e3667140beb6\
-             397a86523c0e9129820665dd7d69e60ceac0d9988addfcb9a3316de6f4084af8\
-             4f70250a833f057bfa960ec8ede6889c4ca3b79c0decfc394b02e8581ba46dfe\
-             132e734223e34900368d9bb2a5087a2c595a444c4b232fc95cc2a766a9e10f7b\
-             c4842c28275a0f131ea0ea3d5ffefa208f52a723be2e85beed036195bf96ea5a\
-             fa5e28716d708ef59b281d1b80c782e1b18b4992602085f478d550588520d994\
-             37ebd17189824cf61f5c0389051167a0679c17e87c61bb1f9a8765bb3a4d0251\
-             f1cf04f81ed426c1bd3c9618ac5f8574fe89ce6b89b4945dd58c1a39ac911ba5",
-        );
-        const CLIENT_D: [u8; 256] = crate::hex_decode(
-            "14f43731db941c019372a657beaae8da3cae6e0903fd72c2ae0797d72b0ef4e6\
-             2927856bd128f1861fa7f27667c5802d370f2f9d0d7d4aa7a504e88d25f471b1\
-             6b0fe1fe666777ae00e159bb858abb1e2674cde474191173d31ae757000d244e\
-             652b8e18bee67b90e6f73ed3fa98caa2afcbc654ed347662e6ad828565ad4860\
-             ef65d75740448190eb2d75aaec68fde78e20eeca81d98505b084d3859c49fc3b\
-             2130beb6b8b2076321d28ba4b35bc3213336a109579990a2eb1fbede6632a5d9\
-             1a2ef0459fa077e28691a503f9ca369966de82923328b58a1ea295f47b85cca8\
-             f2b36cd39a0a93234d2da7313c9191a307c80bd271f0ff74be8a4665149eb791",
-        );
-        const CLIENT_E: u32 = 65537;
-
         #[test]
         fn rsa_client_auth_pss_sign_round_trips_against_verifier() {
             use crate::backends::RsaClientAuth;
@@ -2489,12 +2624,14 @@ mod cipher_aes {
             let auth = RsaClientAuth::from_components(&CLIENT_N, CLIENT_E, &CLIENT_D, &[0x30])
                 .expect("components accepted");
             assert_eq!(
-                ClientAuth::<XorRng>::scheme(&auth),
+                ClientAuth::<XorRng, ()>::scheme(&auth),
                 crate::consts::SIG_SCHEME_RSA_PSS_RSAE_SHA256
             );
 
             let content = b"stand-in CertificateVerify signed content";
-            let sig = auth.sign(content, &mut XorRng::seeded(0x5a)).expect("sign");
+            let sig = auth
+                .sign(&mut (), content, &mut XorRng::seeded(0x5a))
+                .expect("sign");
             assert_eq!(sig.len(), 256);
             let vk = RsaVerifierKey::new(&CLIENT_N, CLIENT_E).expect("vk");
             vk.verify_pss_sha256(content, &sig).expect("PSS verifies");
@@ -2503,7 +2640,7 @@ mod cipher_aes {
             // A different rng yields a different salt → a different (still valid)
             // signature — the entropy actually reaches the PSS encoding.
             let sig2 = auth
-                .sign(content, &mut XorRng::seeded(0xa5))
+                .sign(&mut (), content, &mut XorRng::seeded(0xa5))
                 .expect("sign 2");
             assert_ne!(sig, sig2);
             vk.verify_pss_sha256(content, &sig2)
@@ -2518,7 +2655,7 @@ mod cipher_aes {
             let auth = RsaClientAuth::from_components(&CLIENT_N, CLIENT_E, &CLIENT_D, &[0x30])
                 .expect("components accepted");
             assert!(
-                auth.sign(b"content", &mut ErrorRng).is_err(),
+                auth.sign(&mut (), b"content", &mut ErrorRng).is_err(),
                 "a failing RNG must yield ClientAuthError, not a signature",
             );
         }
@@ -2563,11 +2700,15 @@ mod cipher_aes {
             let auth = RsaClientAuth::from_components(&N, 65537, &D, &[0x30])
                 .expect("components accepted");
             let content = b"stand-in CertificateVerify signed content";
-            let sig = auth.sign(content, &mut XorRng::seeded(0x5a)).expect("sign");
+            let sig = auth
+                .sign(&mut (), content, &mut XorRng::seeded(0x5a))
+                .expect("sign");
             assert_eq!(sig.len(), 384);
             let vk = RsaVerifierKey::new(&N, 65537).expect("vk");
             vk.verify_pss_sha256(content, &sig).expect("PSS verifies");
             assert!(vk.verify_pss_sha256(b"other content", &sig).is_err());
+            #[cfg(feature = "rsa-crypto-hal")]
+            assert!(verifies_pss(&N, 65537, content, &sig));
         }
 
         /// RSA-4096 client-auth sign round-trip — `from_components` signs
@@ -2618,11 +2759,15 @@ mod cipher_aes {
             let auth = RsaClientAuth::from_components(&N, 65537, &D, &[0x30])
                 .expect("components accepted");
             let content = b"stand-in CertificateVerify signed content";
-            let sig = auth.sign(content, &mut XorRng::seeded(0x5a)).expect("sign");
+            let sig = auth
+                .sign(&mut (), content, &mut XorRng::seeded(0x5a))
+                .expect("sign");
             assert_eq!(sig.len(), 512);
             let vk = RsaVerifierKey::new(&N, 65537).expect("vk");
             vk.verify_pss_sha256(content, &sig).expect("PSS verifies");
             assert!(vk.verify_pss_sha256(b"other content", &sig).is_err());
+            #[cfg(feature = "rsa-crypto-hal")]
+            assert!(verifies_pss(&N, 65537, content, &sig));
         }
 
         /// RSA-3072 PSS-SHA256 verify KAT — throwaway `openssl genpkey` key,
@@ -2631,39 +2776,11 @@ mod cipher_aes {
         #[cfg(feature = "rsa-3072")]
         #[test]
         fn rsa_3072_pss_verify_kat() {
-            const N: [u8; 384] = crate::hex_decode(
-                "8b3929bb82fb2819115cc1ff58a41998d0b55e3885f8d0dc5c71496c351deb5c\
-                 e840cfe6a364a8fd041bb8e8ab3d54d964c5d0e2bb08d3c5e9559b14cf8468e6\
-                 25011eb0edb39c04a0cff9b52ebfd870e4f6c7ec79bd9c213406583ae7281c5c\
-                 35bcfce64f4690af0ff56a2a070bbc937843a6f05573b990593198c59d65a25f\
-                 84dfc805ae76f9dd779cc42d1caacae54a9c0e68dc5d4fad3e955e77277b0f77\
-                 35fd0bb09a111513b4c49aa064c43d403640b13b415d495e43683d1e63d19313\
-                 a4f8f276578066964314f882a66713e7e755f887a8a656f8783572782f7c87b3\
-                 dc5a630a8a67c4198457af5fba335bc3679f7be913b0d5329afc4a2a382ddcc5\
-                 53245fee3063f6f597fba9b75473fa47b4a398401164c75a98f3422f47a7040b\
-                 9db40ae9151e7b434c04739194918ff542ce8c11fce8c71f139480aba898a42e\
-                 534b1362264fa1576aaecb67cc871b7572673cb3ff6c4b7f856b96b43c48c711\
-                 1dafbabbdb0bd2d8026fe80328c57ffd1f32f9abea322625fd19b7c5668fd80f",
-            );
-            const SIG: [u8; 384] = crate::hex_decode(
-                "230fed579c34bddc6038756065d5c1e4690a4a60bda6de26696a4d3300844ea1\
-                 5b887112d0d9c285667911ab55141058d7b328857d28f9219499422ab0411778\
-                 e7e41268afd1f19250c11778462020168b1e190eb6d38e38282c27a4da796772\
-                 ebcf14e485734d7553cf4f30f342f1af18a91ffbb2c13aa4d53ed19fbcbee024\
-                 645c9b4ba97e56d9555532e161aee37974374cbf44707a1897109eb44e534dbd\
-                 4aa2ea151095aee702a926130eb0aa5e2934ff0ef3bd6cc1a09f68ca8a79fb72\
-                 f4647787e711701616ca5134d1fa5298660748c8e50de5ebe9127a9f51d866e5\
-                 8c765f3aec5d7c6313493d033636d69e8ada57086fd220faf09d5bd349c0b8d9\
-                 3ce92a158f14421d18395f298e0e707056101414c084d7309be412fef3395834\
-                 2445fd7c164997b18ceed36302c612a8441eefa0021f084b094383085df98490\
-                 de96333ca06ed1dc447f4036620fa22a35a621d447413dc7334c4aefb6256606\
-                 5b04dc8d845e36e1bae1dfceb7083e56d745dd36588fff26079a438b0311940f",
-            );
-            let vk = RsaVerifierKey::new(&N, 65537).expect("vk");
-            vk.verify_pss_sha256(b"krabitls rsa-3072 pss verify KAT", &SIG)
+            let vk = RsaVerifierKey::new(&KAT_3072_N, 65537).expect("vk");
+            vk.verify_pss_sha256(KAT_3072_MSG, &KAT_3072_SIG)
                 .expect("PSS-3072 verifies");
             assert!(
-                vk.verify_pss_sha256(b"krabitls rsa-3072 pss verify KAT!", &SIG)
+                vk.verify_pss_sha256(b"krabitls rsa-3072 pss verify KAT!", &KAT_3072_SIG)
                     .is_err()
             );
         }
@@ -2673,47 +2790,11 @@ mod cipher_aes {
         #[cfg(feature = "rsa-4096")]
         #[test]
         fn rsa_4096_pss_verify_kat() {
-            const N: [u8; 512] = crate::hex_decode(
-                "bb5e23d903a3938b9012ee497960f1b95b5fdfab87e18bf8b13c080d5501524e\
-                 58c0ece4a8be7dfb4158a61b9b0ea1480417e1204435a9162883d424a98c98c1\
-                 fdd0baab4300f77eb4a91bf76667a9300218b0c81abe03249c7e95661629cb40\
-                 1fcf8d16fb090a5ed9689c628afd756eb828da77a71fa8a887b52083ae771007\
-                 12529bd7eb7cb8788f7a75de418c1551e737338cc81cc3bcbe431a373dc9f16f\
-                 3d01147a7b18acc5c768342afbb6adf591867650a491cbefebda20197c96b6d5\
-                 709f39e47c15162af1c42c81e01f42d0654ecb778d94fffd2b46f33bb32e05b5\
-                 f4298ebf7cf7b6a2dee9993a1a82b5f46994a043215dc2bfe21c6f0bf3db6ef4\
-                 e6c3d06f46489ac08ace5b7cd9ebec50f51b61447c57e13beedbb3830c488f16\
-                 c61a48ecb6c0865c204fe0d19241852325b721e9593b37aefaf43fc043939b69\
-                 0c7964e5bfed029366bf3be88667a57f27ebc6cff37caaaddee89c2029c98afb\
-                 3c65c6996a3ed8a0062d9478271b872f87ef149ed82d8f28aa5eb25d9ce6d9c0\
-                 ce63f803a95f016cc4c9b2862e9143dce4f85049721a6ba74dfe8fd9c7fc981a\
-                 78b60272887b33d74a88c0294a1fd4e3d2b82f351eb281cd1df6943c3741808b\
-                 24ebb6316da8085dde021cc65c1c6ee020a6920abd8d740a0dbd524e42088f2c\
-                 f0189fa45a0d043db479ead8d60e52d894906ba8f2884827dfa3a93e11267de3",
-            );
-            const SIG: [u8; 512] = crate::hex_decode(
-                "68603ca6fd4a708c504118907b0aac603f76793be5ae142abf5152145a81aa53\
-                 5a249338548c0ebb76f2aaff57662fef042b384764f27ad3809cc572272b79f0\
-                 d1ad901a59c381818ab70a1a0529de20902c6b36ef07a87a019d07c1116d1f11\
-                 ab55408c3f5e23e888e88206c03f44b76a807f60f96798a2ef08ffe48f36bcf1\
-                 2b2e44a76dd3c257a5d573881076567e16b3545f6bcf33b612373549ff89da7f\
-                 03cca9c28891b1a3e5135b59d08c971a83efc31d50ffcc9d79b409fbb78cacf6\
-                 58f5c97a582fcacd8c53247746a4f26d37f499efcfd2e81d277bcbd286b90283\
-                 c6a19addc1e7d9936cf36e5b73b838f2a65c1a554acd672c71defbca2d005c13\
-                 198e0eb6721f414d70de73c77c205e9703355bc766203e1188fb54cb42c59945\
-                 caeae6da1499eefe109822765a295353ea09de4a5c29e64010f47977b66030fc\
-                 5176232e6df2377096ea2e65f0a51fcfa2675af0f057458d457ce94ef5bff6b3\
-                 dc0b0d90c7cd9a37af4c6c0fddcec3353bac378780cee7a40dcd3bd07b4677da3\
-                 aa0b5cdadd9ab333aec76b5449a527b3a48db796c9a4885d6b02d3e4b9092ea9\
-                 5742c4c7094ea8a229004924609e225ab0e766e9d4151589533f25c804af904e\
-                 08cf28763897d655ffe7e544c81d0565243c5589dae3e56422ece5d6c3c2216a\
-                 7087b378b83d82eab9af11588a22f4a9e33dc9d94b45a2e3051da995f5056db",
-            );
-            let vk = RsaVerifierKey::new(&N, 65537).expect("vk");
-            vk.verify_pss_sha256(b"krabitls rsa-4096 pss verify KAT", &SIG)
+            let vk = RsaVerifierKey::new(&KAT_4096_N, 65537).expect("vk");
+            vk.verify_pss_sha256(KAT_4096_MSG, &KAT_4096_SIG)
                 .expect("PSS-4096 verifies");
             assert!(
-                vk.verify_pss_sha256(b"krabitls rsa-4096 pss verify KAT!", &SIG)
+                vk.verify_pss_sha256(b"krabitls rsa-4096 pss verify KAT!", &KAT_4096_SIG)
                     .is_err()
             );
         }
@@ -2776,6 +2857,8 @@ mod cipher_aes {
             vk.verify_pss_sha256(content, sig_slice)
                 .expect("sub-capacity PSS verifies");
             assert!(vk.verify_pss_sha256(b"tampered", sig_slice).is_err());
+            #[cfg(feature = "rsa-crypto-hal")]
+            assert!(verifies_pss(&N1024, 65537, content, sig_slice));
         }
 
         #[test]
@@ -2851,10 +2934,12 @@ mod mlkem_keyshare {
             session_id: None,
             alpn: None,
             suites: SuiteList::Default,
+            omit_ecdsa_p256: false,
             omit_ecdsa_p384: false,
             omit_ed25519: false,
+            omit_rsa: false,
             mlkem_ek: Some(&ek),
-            #[cfg(all(feature = "p256-kx", feature = "x25519-kx"))]
+            #[cfg(all(feature = "p256-group", feature = "x25519-group"))]
             p256_pub: Some(&FIXTURE_P256_PUB),
         };
         let mut buf = [0u8; 2048];
@@ -2896,10 +2981,12 @@ mod mlkem_keyshare {
             session_id: None,
             alpn: None,
             suites: SuiteList::Default,
+            omit_ecdsa_p256: false,
             omit_ecdsa_p384: false,
             omit_ed25519: false,
+            omit_rsa: false,
             mlkem_ek: Some(&ek),
-            #[cfg(all(feature = "p256-kx", feature = "x25519-kx"))]
+            #[cfg(all(feature = "p256-group", feature = "x25519-group"))]
             p256_pub: Some(&FIXTURE_P256_PUB),
         };
 
@@ -3007,4 +3094,156 @@ mod mlkem_keyshare {
         };
         assert_eq!(parse_server_hello(&short), Err(ParseError::BadKeyShare));
     }
+}
+
+/// The RSA test key and the generator its signatures draw from.
+#[cfg(any(
+    all(feature = "cipher-aes", feature = "rsa", not(feature = "rsa_pss_only")),
+    feature = "rsa-crypto-hal"
+))]
+pub(crate) mod rsa_key {
+    #[cfg(all(feature = "cipher-aes", feature = "rsa", not(feature = "rsa_pss_only")))]
+    /// Seeded xorshift64 test RNG. The PSS salt AND the RSA base blind draw
+    /// from it — the blind's coprimality retry redraws, so the stream must
+    /// advance (a constant fill would loop on a non-coprime `r`). Distinct
+    /// seeds give distinct salts/blinds → distinct signatures. Not a CSPRNG.
+    pub(crate) struct XorRng(u64);
+    #[cfg(all(feature = "cipher-aes", feature = "rsa", not(feature = "rsa_pss_only")))]
+    impl XorRng {
+        pub(crate) fn seeded(seed: u8) -> Self {
+            Self(0xdead_beef_0000_0000 | u64::from(seed).wrapping_add(1))
+        }
+        fn step(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+    #[cfg(all(feature = "cipher-aes", feature = "rsa", not(feature = "rsa_pss_only")))]
+    impl rand_core::TryRng for XorRng {
+        type Error = core::convert::Infallible;
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            Ok(self.step() as u32)
+        }
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            Ok(self.step())
+        }
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            for chunk in dst.chunks_mut(8) {
+                let b = self.step().to_le_bytes();
+                chunk.copy_from_slice(&b[..chunk.len()]);
+            }
+            Ok(())
+        }
+    }
+    #[cfg(all(feature = "cipher-aes", feature = "rsa", not(feature = "rsa_pss_only")))]
+    impl rand_core::TryCryptoRng for XorRng {}
+
+    /// Throwaway RSA-2048 keypair (`openssl genpkey`) — a test vector,
+    /// not a real credential.
+    pub(crate) const CLIENT_N: [u8; 256] = crate::hex_decode(
+        "a2906830b167480a497efc6bbbe503a038fe4778e6e04f09f2e2e3667140beb6\
+         397a86523c0e9129820665dd7d69e60ceac0d9988addfcb9a3316de6f4084af8\
+         4f70250a833f057bfa960ec8ede6889c4ca3b79c0decfc394b02e8581ba46dfe\
+         132e734223e34900368d9bb2a5087a2c595a444c4b232fc95cc2a766a9e10f7b\
+         c4842c28275a0f131ea0ea3d5ffefa208f52a723be2e85beed036195bf96ea5a\
+         fa5e28716d708ef59b281d1b80c782e1b18b4992602085f478d550588520d994\
+         37ebd17189824cf61f5c0389051167a0679c17e87c61bb1f9a8765bb3a4d0251\
+         f1cf04f81ed426c1bd3c9618ac5f8574fe89ce6b89b4945dd58c1a39ac911ba5",
+    );
+    #[cfg(all(feature = "cipher-aes", feature = "rsa", not(feature = "rsa_pss_only")))]
+    pub(crate) const CLIENT_D: [u8; 256] = crate::hex_decode(
+        "14f43731db941c019372a657beaae8da3cae6e0903fd72c2ae0797d72b0ef4e6\
+         2927856bd128f1861fa7f27667c5802d370f2f9d0d7d4aa7a504e88d25f471b1\
+         6b0fe1fe666777ae00e159bb858abb1e2674cde474191173d31ae757000d244e\
+         652b8e18bee67b90e6f73ed3fa98caa2afcbc654ed347662e6ad828565ad4860\
+         ef65d75740448190eb2d75aaec68fde78e20eeca81d98505b084d3859c49fc3b\
+         2130beb6b8b2076321d28ba4b35bc3213336a109579990a2eb1fbede6632a5d9\
+         1a2ef0459fa077e28691a503f9ca369966de82923328b58a1ea295f47b85cca8\
+         f2b36cd39a0a93234d2da7313c9191a307c80bd271f0ff74be8a4665149eb791",
+    );
+    pub(crate) const CLIENT_E: u32 = 65537;
+
+    /// Signed by `KAT_3072_SIG`.
+    #[cfg(feature = "rsa-3072")]
+    pub(crate) const KAT_3072_MSG: &[u8] = b"krabitls rsa-3072 pss verify KAT";
+    /// Throwaway `openssl genpkey` key and its PSS signature of `KAT_3072_MSG`,
+    /// SHA-256 with a 32-octet salt.
+    #[cfg(feature = "rsa-3072")]
+    pub(crate) const KAT_3072_N: [u8; 384] = crate::hex_decode(
+        "8b3929bb82fb2819115cc1ff58a41998d0b55e3885f8d0dc5c71496c351deb5c\
+         e840cfe6a364a8fd041bb8e8ab3d54d964c5d0e2bb08d3c5e9559b14cf8468e6\
+         25011eb0edb39c04a0cff9b52ebfd870e4f6c7ec79bd9c213406583ae7281c5c\
+         35bcfce64f4690af0ff56a2a070bbc937843a6f05573b990593198c59d65a25f\
+         84dfc805ae76f9dd779cc42d1caacae54a9c0e68dc5d4fad3e955e77277b0f77\
+         35fd0bb09a111513b4c49aa064c43d403640b13b415d495e43683d1e63d19313\
+         a4f8f276578066964314f882a66713e7e755f887a8a656f8783572782f7c87b3\
+         dc5a630a8a67c4198457af5fba335bc3679f7be913b0d5329afc4a2a382ddcc5\
+         53245fee3063f6f597fba9b75473fa47b4a398401164c75a98f3422f47a7040b\
+         9db40ae9151e7b434c04739194918ff542ce8c11fce8c71f139480aba898a42e\
+         534b1362264fa1576aaecb67cc871b7572673cb3ff6c4b7f856b96b43c48c711\
+         1dafbabbdb0bd2d8026fe80328c57ffd1f32f9abea322625fd19b7c5668fd80f",
+    );
+    #[cfg(feature = "rsa-3072")]
+    pub(crate) const KAT_3072_SIG: [u8; 384] = crate::hex_decode(
+        "230fed579c34bddc6038756065d5c1e4690a4a60bda6de26696a4d3300844ea1\
+         5b887112d0d9c285667911ab55141058d7b328857d28f9219499422ab0411778\
+         e7e41268afd1f19250c11778462020168b1e190eb6d38e38282c27a4da796772\
+         ebcf14e485734d7553cf4f30f342f1af18a91ffbb2c13aa4d53ed19fbcbee024\
+         645c9b4ba97e56d9555532e161aee37974374cbf44707a1897109eb44e534dbd\
+         4aa2ea151095aee702a926130eb0aa5e2934ff0ef3bd6cc1a09f68ca8a79fb72\
+         f4647787e711701616ca5134d1fa5298660748c8e50de5ebe9127a9f51d866e5\
+         8c765f3aec5d7c6313493d033636d69e8ada57086fd220faf09d5bd349c0b8d9\
+         3ce92a158f14421d18395f298e0e707056101414c084d7309be412fef3395834\
+         2445fd7c164997b18ceed36302c612a8441eefa0021f084b094383085df98490\
+         de96333ca06ed1dc447f4036620fa22a35a621d447413dc7334c4aefb6256606\
+         5b04dc8d845e36e1bae1dfceb7083e56d745dd36588fff26079a438b0311940f",
+    );
+
+    /// Signed by `KAT_4096_SIG`.
+    #[cfg(feature = "rsa-4096")]
+    pub(crate) const KAT_4096_MSG: &[u8] = b"krabitls rsa-4096 pss verify KAT";
+    /// Throwaway `openssl genpkey` key and its PSS signature of `KAT_4096_MSG`,
+    /// SHA-256 with a 32-octet salt.
+    #[cfg(feature = "rsa-4096")]
+    pub(crate) const KAT_4096_N: [u8; 512] = crate::hex_decode(
+        "bb5e23d903a3938b9012ee497960f1b95b5fdfab87e18bf8b13c080d5501524e\
+         58c0ece4a8be7dfb4158a61b9b0ea1480417e1204435a9162883d424a98c98c1\
+         fdd0baab4300f77eb4a91bf76667a9300218b0c81abe03249c7e95661629cb40\
+         1fcf8d16fb090a5ed9689c628afd756eb828da77a71fa8a887b52083ae771007\
+         12529bd7eb7cb8788f7a75de418c1551e737338cc81cc3bcbe431a373dc9f16f\
+         3d01147a7b18acc5c768342afbb6adf591867650a491cbefebda20197c96b6d5\
+         709f39e47c15162af1c42c81e01f42d0654ecb778d94fffd2b46f33bb32e05b5\
+         f4298ebf7cf7b6a2dee9993a1a82b5f46994a043215dc2bfe21c6f0bf3db6ef4\
+         e6c3d06f46489ac08ace5b7cd9ebec50f51b61447c57e13beedbb3830c488f16\
+         c61a48ecb6c0865c204fe0d19241852325b721e9593b37aefaf43fc043939b69\
+         0c7964e5bfed029366bf3be88667a57f27ebc6cff37caaaddee89c2029c98afb\
+         3c65c6996a3ed8a0062d9478271b872f87ef149ed82d8f28aa5eb25d9ce6d9c0\
+         ce63f803a95f016cc4c9b2862e9143dce4f85049721a6ba74dfe8fd9c7fc981a\
+         78b60272887b33d74a88c0294a1fd4e3d2b82f351eb281cd1df6943c3741808b\
+         24ebb6316da8085dde021cc65c1c6ee020a6920abd8d740a0dbd524e42088f2c\
+         f0189fa45a0d043db479ead8d60e52d894906ba8f2884827dfa3a93e11267de3",
+    );
+    #[cfg(feature = "rsa-4096")]
+    pub(crate) const KAT_4096_SIG: [u8; 512] = crate::hex_decode(
+        "68603ca6fd4a708c504118907b0aac603f76793be5ae142abf5152145a81aa53\
+         5a249338548c0ebb76f2aaff57662fef042b384764f27ad3809cc572272b79f0\
+         d1ad901a59c381818ab70a1a0529de20902c6b36ef07a87a019d07c1116d1f11\
+         ab55408c3f5e23e888e88206c03f44b76a807f60f96798a2ef08ffe48f36bcf1\
+         2b2e44a76dd3c257a5d573881076567e16b3545f6bcf33b612373549ff89da7f\
+         03cca9c28891b1a3e5135b59d08c971a83efc31d50ffcc9d79b409fbb78cacf6\
+         58f5c97a582fcacd8c53247746a4f26d37f499efcfd2e81d277bcbd286b90283\
+         c6a19addc1e7d9936cf36e5b73b838f2a65c1a554acd672c71defbca2d005c13\
+         198e0eb6721f414d70de73c77c205e9703355bc766203e1188fb54cb42c59945\
+         caeae6da1499eefe109822765a295353ea09de4a5c29e64010f47977b66030fc\
+         5176232e6df2377096ea2e65f0a51fcfa2675af0f057458d457ce94ef5bff6b3\
+         dc0b0d90c7cd9a37af4c6c0fddcec3353bac378780cee7a40dcd3bd07b4677da3\
+         aa0b5cdadd9ab333aec76b5449a527b3a48db796c9a4885d6b02d3e4b9092ea9\
+         5742c4c7094ea8a229004924609e225ab0e766e9d4151589533f25c804af904e\
+         08cf28763897d655ffe7e544c81d0565243c5589dae3e56422ece5d6c3c2216a\
+         7087b378b83d82eab9af11588a22f4a9e33dc9d94b45a2e3051da995f5056db",
+    );
 }

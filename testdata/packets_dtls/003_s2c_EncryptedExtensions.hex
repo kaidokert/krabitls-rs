@@ -1,0 +1,4 @@
+# EncryptedExtensions datagram (60 bytes) of a DTLS 1.3 handshake captured from a
+# server answering the client of `dtls::client::tests::captured_handshake`:
+# TLS_AES_128_GCM_SHA256, X25519, an Ed25519 leaf, cookie round-trip.
+2e3d9c00377fcda9d4b92609ab0c2c083a8f1f928507bd2e0db925aad58d36ec91c681d1935e91c7650fe07910e628995c2124d4bfa61019c4a6a986

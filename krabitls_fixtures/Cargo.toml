@@ -16,14 +16,20 @@ publish = false
 # forward one of each for a standalone build (the fixtures code itself is
 # cipher/KX-agnostic — only `Transport` + SHA-256). Forwarded via the default,
 # not the krabitls dependency's `features`: krabitls dev-deps this crate with
-# `default-features = false`, so nothing is forced onto krabitls and its per-test
-# config is inherited via feature unification — which keeps a P-256-only
-# (`x25519-kx` off) krabitls testable instead of pinning X25519 on.
+# `default-features = false`, so no cipher or key-exchange group is forced onto
+# krabitls and its per-test config is inherited via feature unification — which
+# keeps a P-256-only (`x25519-kx` off) krabitls testable instead of pinning
+# X25519 on.
+#
+# `ed25519` is the one feature krabitls's dev-dependency does turn on, for
+# every test build: the handshake fixtures its tests replay carry an Ed25519
+# server certificate.
 [features]
 default = ["cipher-aes", "x25519-kx"]
 cipher-aes = ["krabitls/cipher-aes"]
 chacha20 = ["krabitls/chacha20"]
 x25519-kx = ["krabitls/x25519-kx"]
+ed25519 = ["krabitls/ed25519"]
 
 [dependencies]
 krabitls = { path = "../krabitls", default-features = false }

@@ -1,0 +1,38 @@
+# krabitls with every public-key operation on a `krabi-crypto-hal` machine:
+# neither `ed25519_heapless` nor `krabiecdsa`, and `rsa_heapless` without its
+# arithmetic. krabitls's own tests always have `ed25519` on, so this crate is
+# where that build runs a handshake. Not published; CI tests it.
+[package]
+name = "krabitls_hal_probe"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[lib]
+doctest = false
+
+[features]
+default = ["cipher-aes"]
+# Read by krabitls's test board, which the handshake test shares.
+cipher-aes = []
+
+# The board also has a `chacha20` arm, which this build leaves off.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("chacha20"))'] }
+
+[dependencies]
+krabitls = { path = "../krabitls", default-features = false, features = ["cert-der", "cipher-aes", "x25519-group", "p256-group", "ecdsa-certs", "rsa-crypto-hal"] }
+
+# The board's software, from outside krabitls's dependency tree.
+[dev-dependencies]
+krabitls_fixtures = { path = "../krabitls_fixtures", default-features = false }
+krabi-crypto-hal = "0.1"
+ed25519_heapless = { version = "0.7.1", default-features = false, features = ["sha512-sha2", "krabi-crypto-hal"] }
+krabiecdsa = { version = "0.8.2", default-features = false, features = ["krabi-crypto-hal"] }
+rsa_heapless = { version = "0.8.0-alpha.1", default-features = false, features = ["krabi-crypto-hal", "modmath"] }
+modmath = { version = "0.7.2", default-features = false, features = ["krabi-crypto-hal"] }
+fixed-bigint = { version = "0.7.0", default-features = false, features = ["use-unsafe", "zeroize", "cios"] }
+const-num-traits = { version = "0.4.0", default-features = false, features = ["ct"] }
+hmac = { version = "0.13", default-features = false }
+sha2 = { version = "0.11", default-features = false }

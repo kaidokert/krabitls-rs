@@ -4,18 +4,20 @@
 //! accepts a leaf whose outer signature verifies against its own pubkey.
 //! Both are single-cert-chain only; rejects anything longer.
 
-#[cfg(feature = "ecdsa")]
-use crate::backends::ecdsa_verify::EcdsaDerSig;
+#[cfg(feature = "ecdsa-certs")]
+use crate::backends::ecdsa_sig::EcdsaDerSig;
+use crate::traits::Machine;
 use crate::traits::cert::CertView;
 #[cfg(feature = "mldsa")]
 use crate::traits::verify_provider::MlDsa;
-#[cfg(feature = "rsa")]
+#[cfg(feature = "rsa-certs")]
 use crate::traits::verify_provider::Rsa;
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "ecdsa-certs")]
 use crate::traits::verify_provider::{EcdsaP256, EcdsaP384};
-use crate::traits::verify_provider::{Ed25519, SigVerifierProvider, VerifierBackend};
+use crate::traits::verify_provider::{
+    Ed25519, SigVerifierProvider, VerifierBackend, VerifiesOn, VerifyError, VerifyOn,
+};
 use crate::traits::verify_strategy::TrustRootDecision;
-use signature::Verifier;
 use subtle::ConstantTimeEq;
 
 /// Owned pinned pubkey material. Held by [`PinOrSelfSigned`] so the pin
@@ -29,22 +31,22 @@ use subtle::ConstantTimeEq;
 #[repr(align(4))]
 pub enum PinnedPubkeyOwned {
     Ed25519([u8; 32]),
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "rsa-certs")]
     Rsa {
         modulus: heapless::Vec<u8, { MAX_RSA_MODULUS_BYTES }>,
         exponent: u32,
     },
     #[cfg(feature = "mldsa")]
     MlDsa(heapless::Vec<u8, { MAX_MLDSA_PUBKEY_BYTES }>),
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "ecdsa-certs")]
     EcdsaP256([u8; 65]),
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "ecdsa-certs")]
     EcdsaP384([u8; 97]),
 }
 
 /// Maximum RSA modulus size accepted in [`PinnedPubkeyOwned::Rsa`]
 /// (256 = RSA-2048; 128 = RSA-1024 fits too).
-#[cfg(feature = "rsa")]
+#[cfg(feature = "rsa-certs")]
 pub const MAX_RSA_MODULUS_BYTES: usize = 256;
 
 /// Maximum ML-DSA public-key size accepted in [`PinnedPubkeyOwned::MlDsa`]
@@ -59,7 +61,7 @@ impl PinnedPubkeyOwned {
 
     /// RSA constructor: copies `modulus` into a heapless buffer. Errors
     /// when `modulus.len() > MAX_RSA_MODULUS_BYTES`.
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "rsa-certs")]
     pub fn rsa(modulus: &[u8], exponent: u32) -> Result<Self, PinnedPubkeyOwnedError> {
         let mut v: heapless::Vec<u8, { MAX_RSA_MODULUS_BYTES }> = heapless::Vec::new();
         v.extend_from_slice(modulus)
@@ -80,12 +82,12 @@ impl PinnedPubkeyOwned {
         Ok(PinnedPubkeyOwned::MlDsa(v))
     }
 
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "ecdsa-certs")]
     pub fn ecdsa_p256(pubkey: [u8; 65]) -> Self {
         PinnedPubkeyOwned::EcdsaP256(pubkey)
     }
 
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "ecdsa-certs")]
     pub fn ecdsa_p384(pubkey: [u8; 97]) -> Self {
         PinnedPubkeyOwned::EcdsaP384(pubkey)
     }
@@ -93,12 +95,12 @@ impl PinnedPubkeyOwned {
 
 /// Errors constructing [`PinnedPubkeyOwned`]. Always-present so the
 /// fallible `to_owned_pin` / `ClientParams::pinned` return type is
-/// stable across feature sets; under `not(feature = "rsa")` the enum
+/// stable across feature sets; under `not(feature = "rsa-certs")` the enum
 /// is uninhabited and the `Result` always succeeds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum PinnedPubkeyOwnedError {
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "rsa-certs")]
     #[error("RSA modulus exceeds MAX_RSA_MODULUS_BYTES")]
     ModulusTooLong,
     #[cfg(feature = "mldsa")]
@@ -151,8 +153,10 @@ pub enum PinOrSelfSignedError {
     /// Self-signed cert's outer signature didn't verify.
     #[error("self-signed cert signature did not verify")]
     SelfSignatureInvalid,
+    #[error("the machine failed while verifying the self-signature")]
+    Machine,
     /// RSA verifier construction failed (modulus length / exponent invalid).
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "rsa-certs")]
     #[error("RSA verifier construction failed")]
     RsaVerifierInvalid,
     /// ML-DSA verifier construction failed (bad public-key length).
@@ -161,7 +165,7 @@ pub enum PinOrSelfSignedError {
     MlDsaVerifierInvalid,
     /// Cert outer signatureAlgorithm wasn't one we recognize (Ed25519 /
     /// PKCS#1-v1.5 / PSS).
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "rsa-certs")]
     #[error("unrecognized cert outer signatureAlgorithm")]
     UnknownSigAlg,
 }
@@ -178,7 +182,15 @@ impl<P: VerifierBackend> TrustRootDecision<P> for PinOrSelfSigned {
         matches!(self.mode, Mode::Pinned(_))
     }
 
-    fn accept_chain<'src>(&self, chain: &[CertView<'src>]) -> Result<(), Self::Error> {
+    fn accept_chain<'src, H>(
+        &self,
+        machine: &mut H,
+        chain: &[CertView<'src>],
+    ) -> Result<(), Self::Error>
+    where
+        H: Machine,
+        P: VerifiesOn<H>,
+    {
         // SafeStrategy guarantees non-empty (its own `EmptyChain` guard
         // fires first); `first()` is defense in depth for any
         // hand-rolled non-SafeStrategy wrapper.
@@ -201,7 +213,7 @@ impl<P: VerifierBackend> TrustRootDecision<P> for PinOrSelfSigned {
                 if chain.len() != 1 {
                     return Err(PinOrSelfSignedError::MultiCertChain);
                 }
-                verify_self_sig::<P>(leaf)?;
+                verify_self_sig::<H, P>(machine, leaf)?;
             }
         }
 
@@ -210,7 +222,7 @@ impl<P: VerifierBackend> TrustRootDecision<P> for PinOrSelfSigned {
 }
 
 /// Constant-time SEC1-point pin compare (both sides are fixed-length here).
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "ecdsa-certs")]
 fn ct_eq_pin(pubkey: &[u8], pin: &[u8]) -> Result<(), PinOrSelfSignedError> {
     if pubkey.len() == pin.len() && bool::from(pubkey.ct_eq(pin)) {
         Ok(())
@@ -228,7 +240,7 @@ fn verify_pin(leaf: &CertView<'_>, pin: &PinnedPubkeyOwned) -> Result<(), PinOrS
                 Err(PinOrSelfSignedError::PinMismatch)
             }
         }
-        #[cfg(feature = "rsa")]
+        #[cfg(feature = "rsa-certs")]
         (
             CertView::Rsa {
                 modulus, exponent, ..
@@ -258,22 +270,32 @@ fn verify_pin(leaf: &CertView<'_>, pin: &PinnedPubkeyOwned) -> Result<(), PinOrS
                 Err(PinOrSelfSignedError::PinMismatch)
             }
         }
-        #[cfg(feature = "ecdsa")]
+        #[cfg(feature = "ecdsa-certs")]
         (CertView::EcdsaP256 { pubkey, .. }, PinnedPubkeyOwned::EcdsaP256(pin)) => {
             ct_eq_pin(pubkey, pin)
         }
-        #[cfg(feature = "ecdsa")]
+        #[cfg(feature = "ecdsa-certs")]
         (CertView::EcdsaP384 { pubkey, .. }, PinnedPubkeyOwned::EcdsaP384(pin)) => {
             ct_eq_pin(pubkey, pin)
         }
-        #[cfg(any(feature = "rsa", feature = "mldsa", feature = "ecdsa"))]
+        #[cfg(any(feature = "rsa-certs", feature = "mldsa", feature = "ecdsa-certs"))]
         _ => Err(PinOrSelfSignedError::PinAlgorithmMismatch),
     }
 }
 
-fn verify_self_sig<P>(leaf: &CertView<'_>) -> Result<(), PinOrSelfSignedError>
+impl From<VerifyError> for PinOrSelfSignedError {
+    fn from(e: VerifyError) -> Self {
+        match e {
+            VerifyError::BadSignature => PinOrSelfSignedError::SelfSignatureInvalid,
+            VerifyError::Machine => PinOrSelfSignedError::Machine,
+        }
+    }
+}
+
+fn verify_self_sig<H, P>(machine: &mut H, leaf: &CertView<'_>) -> Result<(), PinOrSelfSignedError>
 where
-    P: VerifierBackend,
+    H: Machine,
+    P: VerifiesOn<H>,
 {
     match leaf {
         CertView::Ed25519 {
@@ -284,10 +306,9 @@ where
         } => {
             let v = <P as SigVerifierProvider<Ed25519>>::prepare(pubkey)
                 .map_err(|_| PinOrSelfSignedError::SelfSignatureInvalid)?;
-            v.verify(tbs, signature)
-                .map_err(|_| PinOrSelfSignedError::SelfSignatureInvalid)
+            Ok(v.verify_on(machine, tbs, signature)?)
         }
-        #[cfg(feature = "rsa")]
+        #[cfg(feature = "rsa-certs")]
         CertView::Rsa {
             tbs,
             signature,
@@ -304,14 +325,14 @@ where
                 },
             )
             .map_err(|_| PinOrSelfSignedError::RsaVerifierInvalid)?;
-            v.verify(
+            Ok(v.verify_on(
+                machine,
                 tbs,
-                &crate::backends::rsa_verify::RsaSig {
+                &crate::backends::rsa_sig::RsaSig {
                     scheme: alg,
                     bytes: signature,
                 },
-            )
-            .map_err(|_| PinOrSelfSignedError::SelfSignatureInvalid)
+            )?)
         }
         #[cfg(feature = "mldsa")]
         CertView::MlDsa {
@@ -323,12 +344,15 @@ where
             // Pure ML-DSA over the TBS, empty context — no outer-alg to classify.
             let v = <P as SigVerifierProvider<MlDsa>>::prepare(pubkey)
                 .map_err(|_| PinOrSelfSignedError::MlDsaVerifierInvalid)?;
-            v.verify(tbs, &crate::backends::mldsa_verify::MlDsaSig(signature))
-                .map_err(|_| PinOrSelfSignedError::SelfSignatureInvalid)
+            Ok(v.verify_on(
+                machine,
+                tbs,
+                &crate::backends::mldsa_verify::MlDsaSig(signature),
+            )?)
         }
         // Curve fixes the conventional CertVerify/cert-sig hash pairing
         // (P-256↔SHA-256, P-384↔SHA-384); a non-conventional hash fails closed.
-        #[cfg(feature = "ecdsa")]
+        #[cfg(feature = "ecdsa-certs")]
         CertView::EcdsaP256 {
             tbs,
             signature,
@@ -340,10 +364,9 @@ where
                 .map_err(|_| PinOrSelfSignedError::SelfSignatureInvalid)?;
             let v = <P as SigVerifierProvider<EcdsaP256>>::prepare(pubkey)
                 .map_err(|_| PinOrSelfSignedError::SelfSignatureInvalid)?;
-            v.verify(tbs, &EcdsaDerSig(signature))
-                .map_err(|_| PinOrSelfSignedError::SelfSignatureInvalid)
+            Ok(v.verify_on(machine, tbs, &EcdsaDerSig(signature))?)
         }
-        #[cfg(feature = "ecdsa")]
+        #[cfg(feature = "ecdsa-certs")]
         CertView::EcdsaP384 {
             tbs,
             signature,
@@ -355,8 +378,7 @@ where
                 .map_err(|_| PinOrSelfSignedError::SelfSignatureInvalid)?;
             let v = <P as SigVerifierProvider<EcdsaP384>>::prepare(pubkey)
                 .map_err(|_| PinOrSelfSignedError::SelfSignatureInvalid)?;
-            v.verify(tbs, &EcdsaDerSig(signature))
-                .map_err(|_| PinOrSelfSignedError::SelfSignatureInvalid)
+            Ok(v.verify_on(machine, tbs, &EcdsaDerSig(signature))?)
         }
     }
 }
@@ -396,8 +418,11 @@ mod tests {
         let strategy = PinOrSelfSigned::pinned(PinnedPubkeyOwned::ed25519(PK_A));
         let leaf = ed25519_view(&PK_A);
         let chain = [leaf];
-        let result =
-            <PinOrSelfSigned as TrustRootDecision<RustCrypto>>::accept_chain(&strategy, &chain);
+        let result = <PinOrSelfSigned as TrustRootDecision<RustCrypto>>::accept_chain(
+            &strategy,
+            &mut RustCrypto,
+            &chain,
+        );
         assert!(result.is_ok());
     }
 
@@ -433,6 +458,7 @@ mod tests {
         let mut slot = None;
         let accepted = VerifyStrategy::<RustCrypto>::verify_chain(
             &strat,
+            &mut RustCrypto,
             CertChainView {
                 certs: &[LEAF, OPAQUE_UPPER],
             },
@@ -448,6 +474,7 @@ mod tests {
     mod ecdsa_backend {
         use super::*;
         use crate::backends::DerCert;
+        use crate::test_machine::MachineFaults;
         use crate::traits::CertParser;
         use crate::traits::verify_provider::{
             EcdsaP256, EcdsaP384, Unsupported, VerifyProviderError, WithoutP384,
@@ -489,16 +516,17 @@ mod tests {
         forwards!(
             Ed25519,
             EcdsaP384,
-            #[cfg(feature = "rsa")]
+            #[cfg(feature = "rsa-certs")]
             Rsa,
             #[cfg(feature = "mldsa")]
             MlDsa,
         );
 
-        fn self_signed<P: VerifierBackend>(der: &[u8]) -> Result<(), PinOrSelfSignedError> {
+        fn self_signed<P: VerifiesOn<RustCrypto>>(der: &[u8]) -> Result<(), PinOrSelfSignedError> {
             let chain = [DerCert::parse(der).expect("fixture parses")];
             <PinOrSelfSigned as TrustRootDecision<P>>::accept_chain(
                 &PinOrSelfSigned::self_signed(),
+                &mut RustCrypto,
                 &chain,
             )
         }
@@ -512,6 +540,10 @@ mod tests {
                 Err(PinOrSelfSignedError::SelfSignatureInvalid)
             );
             assert_eq!(self_signed::<WithoutP256>(&P384_SELF_SIGNED), Ok(()));
+            assert_eq!(
+                self_signed::<MachineFaults<RustCrypto>>(P256_SELF_SIGNED),
+                Err(PinOrSelfSignedError::Machine)
+            );
             assert_eq!(
                 self_signed::<WithoutP384<RustCrypto>>(&P384_SELF_SIGNED),
                 Err(PinOrSelfSignedError::SelfSignatureInvalid)
@@ -537,12 +569,17 @@ mod tests {
             };
 
             let mut slot = None;
-            let built_in =
-                VerifyStrategy::<RustCrypto>::verify_chain(&strategy, chain(), &mut slot);
+            let built_in = VerifyStrategy::<RustCrypto>::verify_chain(
+                &strategy,
+                &mut RustCrypto,
+                chain(),
+                &mut slot,
+            );
             assert!(built_in.is_ok());
             let mut slot = None;
             let without = VerifyStrategy::<WithoutP384<RustCrypto>>::verify_chain(
                 &strategy,
+                &mut RustCrypto,
                 chain(),
                 &mut slot,
             );
@@ -555,23 +592,29 @@ mod tests {
         let strategy = PinOrSelfSigned::pinned(PinnedPubkeyOwned::ed25519(PK_A));
         let leaf = ed25519_view(&PK_B);
         let chain = [leaf];
-        let err =
-            <PinOrSelfSigned as TrustRootDecision<RustCrypto>>::accept_chain(&strategy, &chain)
-                .expect_err("must reject mismatched pin");
+        let err = <PinOrSelfSigned as TrustRootDecision<RustCrypto>>::accept_chain(
+            &strategy,
+            &mut RustCrypto,
+            &chain,
+        )
+        .expect_err("must reject mismatched pin");
         assert_eq!(err, PinOrSelfSignedError::PinMismatch);
     }
 
     #[test]
     fn pin_algorithm_mismatch_rejects() {
-        #[cfg(feature = "rsa")]
+        #[cfg(feature = "rsa-certs")]
         {
             let pin = PinnedPubkeyOwned::rsa(&[0xCCu8; 256], 65537).unwrap();
             let strategy = PinOrSelfSigned::pinned(pin);
             let leaf = ed25519_view(&PK_A);
             let chain = [leaf];
-            let err =
-                <PinOrSelfSigned as TrustRootDecision<RustCrypto>>::accept_chain(&strategy, &chain)
-                    .expect_err("must reject algorithm mismatch");
+            let err = <PinOrSelfSigned as TrustRootDecision<RustCrypto>>::accept_chain(
+                &strategy,
+                &mut RustCrypto,
+                &chain,
+            )
+            .expect_err("must reject algorithm mismatch");
             assert_eq!(err, PinOrSelfSignedError::PinAlgorithmMismatch);
         }
     }
@@ -585,8 +628,11 @@ mod tests {
         let v1 = ed25519_view(&PK_A);
         let v2 = ed25519_view(&PK_B);
         let chain = [v1, v2];
-        let result =
-            <PinOrSelfSigned as TrustRootDecision<RustCrypto>>::accept_chain(&strategy, &chain);
+        let result = <PinOrSelfSigned as TrustRootDecision<RustCrypto>>::accept_chain(
+            &strategy,
+            &mut RustCrypto,
+            &chain,
+        );
         assert!(result.is_ok());
     }
 
@@ -599,8 +645,12 @@ mod tests {
         let strategy = PinOrSelfSigned::pinned(PinnedPubkeyOwned::mldsa(&pk).unwrap());
         let leaf = mldsa_view(&pk, &[], &[]);
         assert!(
-            <PinOrSelfSigned as TrustRootDecision<RustCrypto>>::accept_chain(&strategy, &[leaf],)
-                .is_ok()
+            <PinOrSelfSigned as TrustRootDecision<RustCrypto>>::accept_chain(
+                &strategy,
+                &mut RustCrypto,
+                &[leaf],
+            )
+            .is_ok()
         );
 
         let (other, _) = ml_dsa_44::keygen_from_seed(&KeyGenSeed([4; 32])).unwrap();
@@ -608,6 +658,7 @@ mod tests {
         assert_eq!(
             <PinOrSelfSigned as TrustRootDecision<RustCrypto>>::accept_chain(
                 &strategy,
+                &mut RustCrypto,
                 &[mismatch],
             )
             .expect_err("pin mismatch"),
@@ -627,14 +678,19 @@ mod tests {
 
         let leaf = mldsa_view(&pk, &sig, tbs);
         assert!(
-            <PinOrSelfSigned as TrustRootDecision<RustCrypto>>::accept_chain(&strategy, &[leaf],)
-                .is_ok()
+            <PinOrSelfSigned as TrustRootDecision<RustCrypto>>::accept_chain(
+                &strategy,
+                &mut RustCrypto,
+                &[leaf],
+            )
+            .is_ok()
         );
 
         let tampered = mldsa_view(&pk, &sig, b"different tbs");
         assert_eq!(
             <PinOrSelfSigned as TrustRootDecision<RustCrypto>>::accept_chain(
                 &strategy,
+                &mut RustCrypto,
                 &[tampered],
             )
             .expect_err("self-sig over wrong tbs"),
@@ -662,12 +718,18 @@ mod tests {
         let strategy = PinOrSelfSigned::self_signed();
 
         assert_eq!(
-            <PinOrSelfSigned as TrustRootDecision<RustCrypto>>::accept_chain(&strategy, &chain),
+            <PinOrSelfSigned as TrustRootDecision<RustCrypto>>::accept_chain(
+                &strategy,
+                &mut RustCrypto,
+                &chain
+            ),
             Ok(())
         );
         assert_eq!(
             <PinOrSelfSigned as TrustRootDecision<WithoutEd25519<RustCrypto>>>::accept_chain(
-                &strategy, &chain
+                &strategy,
+                &mut RustCrypto,
+                &chain
             ),
             Err(PinOrSelfSignedError::SelfSignatureInvalid)
         );
@@ -680,9 +742,12 @@ mod tests {
         let v1 = ed25519_view(&PK_A);
         let v2 = ed25519_view(&PK_B);
         let chain = [v1, v2];
-        let err =
-            <PinOrSelfSigned as TrustRootDecision<RustCrypto>>::accept_chain(&strategy, &chain)
-                .expect_err("self-signed must reject multi-cert");
+        let err = <PinOrSelfSigned as TrustRootDecision<RustCrypto>>::accept_chain(
+            &strategy,
+            &mut RustCrypto,
+            &chain,
+        )
+        .expect_err("self-signed must reject multi-cert");
         assert_eq!(err, PinOrSelfSignedError::MultiCertChain);
     }
 }

@@ -8,7 +8,7 @@
 use crate::dtls::record::{DtlsSuite, EpochKeys};
 use crate::hkdf::{HkdfLabelError, dtls_handshake_secret, dtls_handshake_traffic_secrets};
 use crate::newtype::{Secret, TranscriptDigest};
-use crate::traits::HkdfSha256;
+use crate::traits::Machine;
 use subtle::ConstantTimeEq;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, thiserror::Error)]
@@ -27,9 +27,9 @@ impl From<HkdfLabelError> for KeyScheduleError {
 
 /// Epoch-2 handshake keys plus the traffic secrets retained for the Finished
 /// MACs and the later application-secret derivation.
-pub(crate) struct HandshakeKeys<S: DtlsSuite> {
-    pub(crate) client: EpochKeys<S>,
-    pub(crate) server: EpochKeys<S>,
+pub(crate) struct HandshakeKeys<S: DtlsSuite, H: Machine> {
+    pub(crate) client: EpochKeys<S, H>,
+    pub(crate) server: EpochKeys<S, H>,
     pub(crate) client_hs_ts: Secret,
     pub(crate) server_hs_ts: Secret,
     pub(crate) hs_secret: Secret,
@@ -38,22 +38,39 @@ pub(crate) struct HandshakeKeys<S: DtlsSuite> {
 /// Derive the handshake-epoch keys from the X25519 shared secret and
 /// `transcript_hash(ClientHello…ServerHello)` (with the HRR/message-hash
 /// substitution already folded in by the caller).
-pub(crate) fn derive_handshake_keys<S: DtlsSuite, H: HkdfSha256>(
+impl<S: DtlsSuite, H: Machine> HandshakeKeys<S, H> {
+    /// Give both AEAD keys back to the machine.
+    pub(crate) fn destroy(self, machine: &mut H) {
+        self.client.destroy(machine);
+        self.server.destroy(machine);
+    }
+}
+
+pub(crate) fn derive_handshake_keys<S: DtlsSuite, H: Machine>(
+    machine: &mut H,
     shared_secret: &[u8; 32],
     transcript_hash_ch_sh: &TranscriptDigest,
-) -> Result<HandshakeKeys<S>, KeyScheduleError> {
+) -> Result<HandshakeKeys<S, H>, KeyScheduleError> {
     // The KEM agreement already rejects a low-order / all-zero secret (RFC 8446
     // §7.4.2.1); re-check here as defense in depth for any other caller.
     if bool::from(shared_secret.ct_eq(&[0u8; 32])) {
         return Err(KeyScheduleError::DhAllZero);
     }
 
-    let hs = dtls_handshake_secret::<H>(&shared_secret[..])?;
+    let hs = dtls_handshake_secret(machine, &shared_secret[..])?;
     let (client_hs_ts, server_hs_ts) =
-        dtls_handshake_traffic_secrets::<H>(&hs, transcript_hash_ch_sh)?;
+        dtls_handshake_traffic_secrets(machine, &hs, transcript_hash_ch_sh)?;
+    let client = EpochKeys::<S, H>::derive(machine, &client_hs_ts)?;
+    let server = match EpochKeys::<S, H>::derive(machine, &server_hs_ts) {
+        Ok(server) => server,
+        Err(e) => {
+            client.destroy(machine);
+            return Err(e.into());
+        }
+    };
     Ok(HandshakeKeys {
-        client: EpochKeys::<S>::derive::<H>(&client_hs_ts)?,
-        server: EpochKeys::<S>::derive::<H>(&server_hs_ts)?,
+        client,
+        server,
         client_hs_ts,
         server_hs_ts,
         hs_secret: hs,
@@ -85,7 +102,8 @@ mod tests {
         let shared = ed25519_heapless::hazmat::x25519::<Bn>(&priv_key, &server_pub).unwrap();
 
         let hk =
-            derive_handshake_keys::<Suite, RustCrypto>(&shared, &EMPTY_TRANSCRIPT_HASH).unwrap();
+            derive_handshake_keys::<Suite, _>(&mut RustCrypto, &shared, &EMPTY_TRANSCRIPT_HASH)
+                .unwrap();
 
         // "c hs traffic" and "s hs traffic" diverge.
         assert_ne!(hk.client_hs_ts.as_bytes(), hk.server_hs_ts.as_bytes());
@@ -100,11 +118,14 @@ mod tests {
         };
         let n = hk
             .client
-            .seal(hdr, b"finflight", CT_HANDSHAKE, &mut buf)
+            .seal(&mut RustCrypto, hdr, b"finflight", CT_HANDSHAKE, &mut buf)
             .unwrap()
             .len();
         assert_eq!(
-            hk.client.open(0, 0, &mut buf[..n]).unwrap().content,
+            hk.client
+                .open(&mut RustCrypto, 0, 0, &mut buf[..n])
+                .unwrap()
+                .content,
             b"finflight"
         );
     }
@@ -113,7 +134,8 @@ mod tests {
     fn all_zero_shared_secret_is_rejected() {
         // A low-order server share yields an all-zero X25519 secret; the key
         // schedule must abort on it (RFC 8446 §7.4.2.1).
-        let err = derive_handshake_keys::<Suite, RustCrypto>(&[0u8; 32], &EMPTY_TRANSCRIPT_HASH);
+        let err =
+            derive_handshake_keys::<Suite, _>(&mut RustCrypto, &[0u8; 32], &EMPTY_TRANSCRIPT_HASH);
         assert_eq!(err.err(), Some(KeyScheduleError::DhAllZero));
     }
 }

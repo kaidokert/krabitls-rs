@@ -12,6 +12,13 @@ run_suite.py` (the script must run from that directory).
   CertificateVerify (its own signature). Cost is dominated by that client
   signature, so it is roughly key-exchange- and cipher-independent.
 
+`run_suite.py` also builds each row with the `hal` feature (`hal-rsa` for the
+RSA rows). That build verifies, exchanges keys and signs on
+`footprint_handshakes::hal::HalMachine`, a `krabi-crypto-hal` machine assembled
+from the primitive crates' own software machines. Hashing, HKDF and the AEAD
+stay on `RustCrypto`, and ML-DSA and the ML-KEM hybrid have no hal marker.
+The suite reports both builds side by side.
+
 Peak stack is the per-record key-schedule storage plus the deepest crypto chain;
 the bulk of a large row is the asymmetric primitive (ML-DSA / ML-KEM / RSA), not
 the protocol.

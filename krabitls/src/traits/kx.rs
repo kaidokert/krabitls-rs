@@ -1,4 +1,4 @@
-//! Pluggable key-exchange backend, symmetric with [`AeadBackend`](crate::traits::AeadBackend)
+//! Pluggable key-exchange backend
 //! and [`VerifierBackend`](crate::traits::VerifierBackend).
 //!
 //! A [`KxBackend`] names one [`KxGroup`] per TLS 1.3 named group the profile
@@ -9,7 +9,7 @@
 //! the bundled X25519 / P-256 / ML-KEM primitives.
 
 use rand_core::TryCryptoRng;
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::Zeroizing;
 
 // Longest client `key_share` this build can emit — the largest enabled group's
 // `CLIENT_SHARE_LEN`. X25519MLKEM768 (ML-KEM ek ‖ X25519 pub) dominates when
@@ -17,9 +17,9 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 // `KEY_SHARE_KEY_LEN` selection in the crate root.
 #[cfg(feature = "mlkem")]
 pub const MAX_CLIENT_SHARE_LEN: usize = crate::backends::mlkem::MLKEM768_EK_BYTES + 32;
-#[cfg(all(not(feature = "mlkem"), feature = "p256-kx"))]
-pub const MAX_CLIENT_SHARE_LEN: usize = crate::backends::ecdhe::P256_SHARE_BYTES;
-#[cfg(all(not(feature = "mlkem"), not(feature = "p256-kx")))]
+#[cfg(all(not(feature = "mlkem"), feature = "p256-group"))]
+pub const MAX_CLIENT_SHARE_LEN: usize = crate::consts::P256_SHARE_BYTES;
+#[cfg(all(not(feature = "mlkem"), not(feature = "p256-group")))]
 pub const MAX_CLIENT_SHARE_LEN: usize = 32;
 
 /// Longest IKM a group derives: 64 for the X25519MLKEM768 hybrid (two 32-byte
@@ -46,6 +46,18 @@ impl ClientShareBuf {
             buf: [0u8; MAX_CLIENT_SHARE_LEN],
             len: 0,
         }
+    }
+
+    /// A share of exactly `bytes`, sized to fit at compile time.
+    pub(crate) const fn from_array<const N: usize>(bytes: [u8; N]) -> Self {
+        const { assert!(N <= MAX_CLIENT_SHARE_LEN) }
+        let mut buf = [0u8; MAX_CLIENT_SHARE_LEN];
+        let mut i = 0;
+        while i < N {
+            buf[i] = bytes[i];
+            i += 1;
+        }
+        Self { buf, len: N }
     }
 
     /// Append `bytes`; `Err` if it would exceed [`MAX_CLIENT_SHARE_LEN`].
@@ -91,11 +103,28 @@ impl SharedSecretBuf {
     }
 }
 
-/// One TLS 1.3 key-exchange named group. Ephemeral-only: [`generate`](Self::generate)
-/// hands back the `key_share` bytes and a secret held through the typestate;
-/// [`derive`](Self::derive) consumes that secret (single-use, zeroize-on-drop)
-/// against the server's share to yield the IKM.
-pub trait KxGroup {
+/// Why a [`KxGroup`] operation failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum KxError {
+    /// No usable entropy could be drawn.
+    #[error("no usable entropy for the key share")]
+    Rng,
+    /// The server's share is malformed, or the group rejects it (off the
+    /// curve, low order, an all-zero result).
+    #[error("server key share rejected")]
+    BadShare,
+    /// The machine failed.
+    #[error("the machine failed in key exchange")]
+    Machine,
+}
+
+/// One TLS 1.3 key-exchange named group, run on a machine of type `H`.
+/// Ephemeral-only: [`generate`](Self::generate) hands back the `key_share`
+/// bytes and a secret held through the typestate; [`derive`](Self::derive)
+/// consumes that secret against the server's share to yield the IKM, and
+/// [`discard`](Self::discard) gives back one the handshake will not use.
+/// A software group ignores the machine.
+pub trait KxGroup<H: ?Sized> {
     /// `supported_groups` / `key_share` codepoint (e.g. `0x001d` X25519).
     const NAMED_GROUP: u16;
     /// Bytes written into the client `key_share` entry.
@@ -103,33 +132,75 @@ pub trait KxGroup {
     /// IKM length (32 for X25519 / P-256, 64 for the hybrid).
     const SHARED_SECRET_LEN: usize;
 
-    /// Ephemeral private holder; moved (not copied) through the typestate and
-    /// dropped in place on any handshake abort. The [`ZeroizeOnDrop`] bound keeps
-    /// a backend from parking the raw scalar in a plain buffer that leaks on drop
-    /// — the holder must clear the secret when it falls (e.g. wrap it in
-    /// [`Zeroizing`], the pattern the bundled groups use).
-    type Secret: ZeroizeOnDrop;
-    type Error;
+    /// Ephemeral private holder, moved (not copied) through the typestate.
+    /// Every one reaches [`derive`](Self::derive) or
+    /// [`discard`](Self::discard), so a handle to a hardware slot is freed;
+    /// one that holds the scalar itself should still clear it on drop, as the
+    /// bundled groups do with [`Zeroizing`].
+    type Secret;
 
     fn generate<R: TryCryptoRng + ?Sized>(
+        machine: &mut H,
         rng: &mut R,
-    ) -> Result<(Self::Secret, ClientShareBuf), Self::Error>;
+    ) -> Result<(Self::Secret, ClientShareBuf), KxError>;
 
     /// Consume `secret` against the server's `key_share` and return the IKM.
-    fn derive(secret: Self::Secret, server_share: &[u8]) -> Result<SharedSecretBuf, Self::Error>;
+    fn derive(
+        machine: &mut H,
+        secret: Self::Secret,
+        server_share: &[u8],
+    ) -> Result<SharedSecretBuf, KxError>;
+
+    /// Give back a secret that will not be agreed.
+    fn discard(machine: &mut H, secret: Self::Secret) {
+        let _ = machine;
+        drop(secret);
+    }
+}
+
+/// A named group the backend cannot run. Its key share is never generated, so
+/// a connection that needs it fails with [`KxError::Machine`].
+#[cfg(any(
+    all(feature = "x25519-group", not(feature = "x25519-kx")),
+    all(feature = "p256-group", not(feature = "p256-kx"))
+))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoGroup<const NAMED_GROUP: u16, const SHARE_LEN: usize, const SECRET_LEN: usize>;
+
+#[cfg(any(
+    all(feature = "x25519-group", not(feature = "x25519-kx")),
+    all(feature = "p256-group", not(feature = "p256-kx"))
+))]
+impl<H: ?Sized, const NAMED_GROUP: u16, const SHARE_LEN: usize, const SECRET_LEN: usize> KxGroup<H>
+    for NoGroup<NAMED_GROUP, SHARE_LEN, SECRET_LEN>
+{
+    const NAMED_GROUP: u16 = NAMED_GROUP;
+    const CLIENT_SHARE_LEN: usize = SHARE_LEN;
+    const SHARED_SECRET_LEN: usize = SECRET_LEN;
+    type Secret = core::convert::Infallible;
+
+    fn generate<R: TryCryptoRng + ?Sized>(
+        _: &mut H,
+        _: &mut R,
+    ) -> Result<(Self::Secret, ClientShareBuf), KxError> {
+        Err(KxError::Machine)
+    }
+
+    fn derive(_: &mut H, secret: Self::Secret, _: &[u8]) -> Result<SharedSecretBuf, KxError> {
+        match secret {}
+    }
 }
 
 /// The single key-exchange backend a [`ClientConfig`](crate::client::ClientConfig)
 /// threads: it names the concrete [`KxGroup`] for each named group the build can
-/// advertise. Aggregates the groups the way [`AeadBackend`](crate::traits::AeadBackend)
-/// aggregates the ciphers.
-pub trait KxBackend {
-    #[cfg(feature = "x25519-kx")]
-    type X25519: KxGroup;
-    #[cfg(feature = "p256-kx")]
-    type P256: KxGroup;
+/// advertise, on machines of type `H`.
+pub trait KxBackend<H: ?Sized> {
+    #[cfg(feature = "x25519-group")]
+    type X25519: KxGroup<H>;
+    #[cfg(feature = "p256-group")]
+    type P256: KxGroup<H>;
     /// The X25519MLKEM768 hybrid as one composite group
     /// (draft-ietf-tls-ecdhe-mlkem).
     #[cfg(feature = "mlkem")]
-    type X25519MlKem768: KxGroup;
+    type X25519MlKem768: KxGroup<H>;
 }

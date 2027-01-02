@@ -7,6 +7,10 @@ use super::scratch::{
     TLS_HEADER,
 };
 use super::{ClientConfig, ClientParams, Scratch};
+#[cfg(feature = "cipher-aes")]
+use crate::aead::Aes128GcmSha256;
+#[cfg(feature = "chacha20")]
+use crate::aead::ChaCha20Poly1305Sha256;
 use crate::client_flight::ClientAuthSign;
 use crate::connection::{
     AppData, FlightStep, NegotiatedSuite, ServerFlightDone, WaitServerFlight, WaitServerHello,
@@ -20,18 +24,9 @@ use crate::identity::verify_hostname;
 use crate::server_flight::{
     certificate_request_context, certificate_request_sig_algs, extract_chain, parse_server_flight,
 };
-use crate::traits::AeadBackend;
 use crate::traits::CertParser;
 use crate::traits::verify_strategy::{CertChainView, PreparedVerifier, VerifyStrategy};
 use rand_core::TryCryptoRng;
-
-/// The config's negotiated AES / ChaCha suites, routed through its
-/// [`AeadBackend`]. Keeps the typestate dispatch readable where it would
-/// otherwise spell out the full projection.
-#[cfg(feature = "cipher-aes")]
-type ConfAes<C> = <<C as ClientConfig>::Aead as AeadBackend>::Aes;
-#[cfg(feature = "chacha20")]
-type ConfChaCha<C> = <<C as ClientConfig>::Aead as AeadBackend>::ChaCha;
 
 /// Recv-buffer cursor state.
 ///
@@ -96,21 +91,55 @@ impl PostHandshakeReasm {
 /// plus pre-suite and terminal states.
 #[allow(clippy::large_enum_variant)] // post-handshake variants carry app keys; size is dominated by the typestate, not the enum tag
 pub(crate) enum EngineState<C: ClientConfig> {
-    WaitServerHello(TlsConnection<WaitServerHello<C::Kx>, C::Hkdf>),
+    WaitServerHello(TlsConnection<WaitServerHello<C::Kx, C::Machine>, C::Machine>),
     #[cfg(feature = "cipher-aes")]
-    WaitFlightAes(TlsConnection<WaitServerFlight<ConfAes<C>>, C::Hkdf>),
+    WaitFlightAes(TlsConnection<WaitServerFlight<Aes128GcmSha256, C::Machine>, C::Machine>),
     #[cfg(feature = "chacha20")]
-    WaitFlightChaCha(TlsConnection<WaitServerFlight<ConfChaCha<C>>, C::Hkdf>),
+    WaitFlightChaCha(
+        TlsConnection<WaitServerFlight<ChaCha20Poly1305Sha256, C::Machine>, C::Machine>,
+    ),
     #[cfg(feature = "cipher-aes")]
-    AppAes(TlsConnection<AppData<ConfAes<C>>, C::Hkdf>),
+    AppAes(TlsConnection<AppData<Aes128GcmSha256, C::Machine>, C::Machine>),
     #[cfg(feature = "chacha20")]
-    AppChaCha(TlsConnection<AppData<ConfChaCha<C>>, C::Hkdf>),
+    AppChaCha(TlsConnection<AppData<ChaCha20Poly1305Sha256, C::Machine>, C::Machine>),
     /// Terminal sentinel; also used as the `mem::replace` placeholder
     /// during state transitions.
     Closed,
 }
 
 impl<C: ClientConfig> EngineState<C> {
+    /// Close, giving the machine back the transcript and the record keys
+    /// the state holds.
+    fn release(&mut self, machine: &mut C::Machine) {
+        // A connected state gives its keys back where it lies and is then
+        // dropped there, so its secrets are not copied through the stack.
+        match self {
+            EngineState::Closed => return,
+            #[cfg(feature = "cipher-aes")]
+            EngineState::AppAes(conn) => conn.release_keys(machine),
+            #[cfg(feature = "chacha20")]
+            EngineState::AppChaCha(conn) => conn.release_keys(machine),
+            _ => return self.release_handshake(machine),
+        }
+        *self = EngineState::Closed;
+    }
+
+    /// [`release`](Self::release) for a state that still holds the
+    /// transcript, which is released by value. Kept out of line so that
+    /// releasing a connected state does not reserve a frame for the move.
+    #[cold]
+    #[inline(never)]
+    fn release_handshake(&mut self, machine: &mut C::Machine) {
+        match core::mem::replace(self, EngineState::Closed) {
+            EngineState::WaitServerHello(conn) => conn.discard(machine),
+            #[cfg(feature = "cipher-aes")]
+            EngineState::WaitFlightAes(conn) => conn.discard(machine),
+            #[cfg(feature = "chacha20")]
+            EngineState::WaitFlightChaCha(conn) => conn.discard(machine),
+            _ => {}
+        }
+    }
+
     pub fn in_data_phase(&self) -> bool {
         match self {
             #[cfg(feature = "cipher-aes")]
@@ -144,6 +173,7 @@ pub(crate) struct TlsEngine<
     const MAX_CHAIN: usize,
 > {
     pub(crate) scratch: &'s mut Scratch<FLIGHT, RECV, SEND>,
+    pub(crate) machine: C::Machine,
     pub(crate) state: EngineState<C>,
     pub(crate) recv: RecvState,
 
@@ -179,6 +209,7 @@ impl<
 {
     pub(crate) fn new(
         scratch: &'s mut Scratch<FLIGHT, RECV, SEND>,
+        machine: C::Machine,
         init_state: EngineState<C>,
         our_recv_limit: RecordSizeLimit,
         peer_recv_limit: RecordSizeLimit,
@@ -190,6 +221,7 @@ impl<
         scratch.reassembler.clear();
         Self {
             scratch,
+            machine,
             state: init_state,
             recv: RecvState::new(),
             send_pending_len: 0,
@@ -244,7 +276,7 @@ impl<
     ) -> Result<EngineEvent, HandshakeError>
     where
         V: VerifyStrategy<C::Verifiers>,
-        A: ClientAuthSign<R>,
+        A: ClientAuthSign<R, C::Machine>,
         R: TryCryptoRng + ?Sized,
     {
         loop {
@@ -281,6 +313,19 @@ impl<
                 }
             }
         }
+    }
+}
+
+impl<
+    C: ClientConfig,
+    const FLIGHT: usize,
+    const RECV: usize,
+    const SEND: usize,
+    const MAX_CHAIN: usize,
+> Drop for TlsEngine<'_, C, FLIGHT, RECV, SEND, MAX_CHAIN>
+{
+    fn drop(&mut self) {
+        self.state.release(&mut self.machine);
     }
 }
 
@@ -409,7 +454,7 @@ impl<
     ) -> Result<(), HandshakeError>
     where
         V: VerifyStrategy<C::Verifiers>,
-        A: ClientAuthSign<R>,
+        A: ClientAuthSign<R, C::Machine>,
         R: TryCryptoRng + ?Sized,
     {
         match &self.state {
@@ -473,7 +518,7 @@ impl<
 
         let record = &self.scratch.recv_record[start..end];
         let negotiated = conn
-            .read_server_hello_with_backend::<C::Aead>(record)
+            .read_server_hello(&mut self.machine, record)
             .map_err(|e| {
                 self.closed = true;
                 HandshakeError::Connection(e)
@@ -503,7 +548,7 @@ impl<
     ) -> Result<(), HandshakeError>
     where
         V: VerifyStrategy<C::Verifiers>,
-        A: ClientAuthSign<R>,
+        A: ClientAuthSign<R, C::Machine>,
         R: TryCryptoRng + ?Sized,
     {
         // RFC 8449 limit applies to protected records only; CCS is
@@ -524,11 +569,13 @@ impl<
             match &mut self.state {
                 #[cfg(feature = "cipher-aes")]
                 EngineState::WaitFlightAes(conn) => conn.feed_server_record_inplace(
+                    &mut self.machine,
                     &mut scratch.recv_record[start..end],
                     &mut scratch.reassembler,
                 ),
                 #[cfg(feature = "chacha20")]
                 EngineState::WaitFlightChaCha(conn) => conn.feed_server_record_inplace(
+                    &mut self.machine,
                     &mut scratch.recv_record[start..end],
                     &mut scratch.reassembler,
                 ),
@@ -554,7 +601,7 @@ impl<
     ) -> Result<(), HandshakeError>
     where
         V: VerifyStrategy<C::Verifiers>,
-        A: ClientAuthSign<R>,
+        A: ClientAuthSign<R, C::Machine>,
         R: TryCryptoRng + ?Sized,
     {
         if let Some(peer_limit) = self
@@ -612,7 +659,7 @@ impl<
         let mut slot: Option<PreparedVerifier<C::Verifiers>> = None;
         let trusted = params
             .verify
-            .verify_chain(chain_view, &mut slot)
+            .verify_chain(&mut self.machine, chain_view, &mut slot)
             .map_err(|_| HandshakeError::StrategyRejected)?;
 
         // Cross-check: a strategy that returns a prepared verifier built
@@ -642,6 +689,7 @@ impl<
             EngineState::WaitFlightAes(conn) => {
                 let d = conn
                     .finalize_server_flight::<FLIGHT, C::Verifiers>(
+                        &mut self.machine,
                         &self.scratch.reassembler,
                         prepared,
                         &leaf_view,
@@ -653,6 +701,7 @@ impl<
             EngineState::WaitFlightChaCha(conn) => {
                 let d = conn
                     .finalize_server_flight::<FLIGHT, C::Verifiers>(
+                        &mut self.machine,
                         &self.scratch.reassembler,
                         prepared,
                         &leaf_view,
@@ -676,6 +725,7 @@ impl<
             FlightDone::Aes(d) => {
                 let (cf_bytes, app) = match cert_request {
                     Some((ctx, sig_algs)) => d.finish_handshake_with_policy(
+                        &mut self.machine,
                         &params.client_auth,
                         ctx,
                         sig_algs,
@@ -684,7 +734,7 @@ impl<
                         &mut self.scratch.recv_record,
                         &mut self.scratch.send_record,
                     ),
-                    None => d.finish_handshake(&mut self.scratch.send_record),
+                    None => d.finish_handshake(&mut self.machine, &mut self.scratch.send_record),
                 }
                 .map_err(HandshakeError::Connection)?;
                 let cf_len = cf_bytes.len();
@@ -695,6 +745,7 @@ impl<
             FlightDone::ChaCha(d) => {
                 let (cf_bytes, app) = match cert_request {
                     Some((ctx, sig_algs)) => d.finish_handshake_with_policy(
+                        &mut self.machine,
                         &params.client_auth,
                         ctx,
                         sig_algs,
@@ -703,7 +754,7 @@ impl<
                         &mut self.scratch.recv_record,
                         &mut self.scratch.send_record,
                     ),
-                    None => d.finish_handshake(&mut self.scratch.send_record),
+                    None => d.finish_handshake(&mut self.machine, &mut self.scratch.send_record),
                 }
                 .map_err(HandshakeError::Connection)?;
                 let cf_len = cf_bytes.len();
@@ -722,9 +773,9 @@ impl<
 
 enum FlightDone<C: ClientConfig> {
     #[cfg(feature = "cipher-aes")]
-    Aes(TlsConnection<ServerFlightDone<ConfAes<C>>, C::Hkdf>),
+    Aes(TlsConnection<ServerFlightDone<Aes128GcmSha256>, C::Machine>),
     #[cfg(feature = "chacha20")]
-    ChaCha(TlsConnection<ServerFlightDone<ConfChaCha<C>>, C::Hkdf>),
+    ChaCha(TlsConnection<ServerFlightDone<ChaCha20Poly1305Sha256>, C::Machine>),
 }
 
 // ============================================================================
@@ -756,7 +807,16 @@ impl<
                 return Ok(EngineEvent::Closed);
             }
 
-            match self.frame_one_record()? {
+            let framed = match self.frame_one_record() {
+                Ok(framed) => framed,
+                // Fatal like any other error on a record of the data phase.
+                Err(e) => {
+                    self.state.release(&mut self.machine);
+                    self.closed = true;
+                    return Err(e);
+                }
+            };
+            match framed {
                 Framed::Need => return Ok(EngineEvent::Recv),
                 Framed::Record {
                     start,
@@ -781,6 +841,7 @@ impl<
         match self.dispatch_data_record_inner(start, end, outer_type) {
             Ok(()) => Ok(()),
             Err(e) => {
+                self.state.release(&mut self.machine);
                 self.closed = true;
                 Err(e)
             }
@@ -824,11 +885,11 @@ impl<
         match &mut self.state {
             #[cfg(feature = "cipher-aes")]
             EngineState::AppAes(conn) => conn
-                .decrypt_record_inplace(&mut scratch.recv_record[start..end])
+                .decrypt_record_inplace(&mut self.machine, &mut scratch.recv_record[start..end])
                 .map_err(HandshakeError::Connection),
             #[cfg(feature = "chacha20")]
             EngineState::AppChaCha(conn) => conn
-                .decrypt_record_inplace(&mut scratch.recv_record[start..end])
+                .decrypt_record_inplace(&mut self.machine, &mut scratch.recv_record[start..end])
                 .map_err(HandshakeError::Connection),
             _ => Err(HandshakeError::Internal(
                 InternalError::HandshakeStepWrongState,
@@ -866,6 +927,7 @@ impl<
                 let level = self.scratch.recv_record[body_offset];
                 let description = self.scratch.recv_record[body_offset + 1];
                 if level == 1 && description == 0 {
+                    self.state.release(&mut self.machine);
                     self.closed = true;
                     Ok(())
                 } else {
@@ -964,9 +1026,9 @@ impl<
     fn process_key_update(&mut self, update_requested: bool) -> Result<(), HandshakeError> {
         match &mut self.state {
             #[cfg(feature = "cipher-aes")]
-            EngineState::AppAes(conn) => conn.apply_recv_key_update(),
+            EngineState::AppAes(conn) => conn.apply_recv_key_update(&mut self.machine),
             #[cfg(feature = "chacha20")]
-            EngineState::AppChaCha(conn) => conn.apply_recv_key_update(),
+            EngineState::AppChaCha(conn) => conn.apply_recv_key_update(&mut self.machine),
             _ => {
                 return Err(HandshakeError::Internal(
                     InternalError::HandshakeStepWrongState,
@@ -984,20 +1046,20 @@ impl<
             #[cfg(feature = "cipher-aes")]
             EngineState::AppAes(conn) => {
                 let n = conn
-                    .encrypt_key_update(false, &mut scratch.send_record)
+                    .encrypt_key_update(&mut self.machine, false, &mut scratch.send_record)
                     .map_err(HandshakeError::Connection)?
                     .len();
-                conn.apply_send_key_update()
+                conn.apply_send_key_update(&mut self.machine)
                     .map_err(HandshakeError::Connection)?;
                 n
             }
             #[cfg(feature = "chacha20")]
             EngineState::AppChaCha(conn) => {
                 let n = conn
-                    .encrypt_key_update(false, &mut scratch.send_record)
+                    .encrypt_key_update(&mut self.machine, false, &mut scratch.send_record)
                     .map_err(HandshakeError::Connection)?
                     .len();
-                conn.apply_send_key_update()
+                conn.apply_send_key_update(&mut self.machine)
                     .map_err(HandshakeError::Connection)?;
                 n
             }
@@ -1083,6 +1145,7 @@ impl<
             #[cfg(feature = "cipher-aes")]
             EngineState::AppAes(conn) => conn
                 .encrypt_record(
+                    &mut self.machine,
                     &plaintext[..chunk_len],
                     CT_APPLICATION_DATA,
                     &mut scratch.send_record,
@@ -1092,6 +1155,7 @@ impl<
             #[cfg(feature = "chacha20")]
             EngineState::AppChaCha(conn) => conn
                 .encrypt_record(
+                    &mut self.machine,
                     &plaintext[..chunk_len],
                     CT_APPLICATION_DATA,
                     &mut scratch.send_record,
@@ -1130,7 +1194,7 @@ impl<
     /// Force terminal state after a transport mid-record write failure;
     /// a wrapper retry would resend duplicate bytes and desync AEAD.
     pub(crate) fn mark_terminal(&mut self) {
-        self.state = EngineState::Closed;
+        self.state.release(&mut self.machine);
         self.closed = true;
         self.send_pending_len = 0;
         self.send_acked = 0;
@@ -1139,7 +1203,10 @@ impl<
     }
 
     /// Queue `close_notify` and flip to closed. Idempotent. Returns
-    /// `Busy` if a Send is pending. Pre-handshake close just flips the flag.
+    /// `Busy` if a Send is pending. Whatever the state holds of the
+    /// machine's, the transcript and the record keys, is released here: the
+    /// `close_notify` is already sealed, and nothing is sealed or opened
+    /// after it.
     pub(crate) fn close(&mut self) -> Result<(), HandshakeError> {
         if self.closed {
             return Ok(());
@@ -1148,6 +1215,7 @@ impl<
             return Err(HandshakeError::Busy);
         }
         if !self.state.in_data_phase() {
+            self.state.release(&mut self.machine);
             self.closed = true;
             return Ok(());
         }
@@ -1156,12 +1224,22 @@ impl<
         let record_len = match &mut self.state {
             #[cfg(feature = "cipher-aes")]
             EngineState::AppAes(conn) => conn
-                .encrypt_record(&CLOSE_NOTIFY_ALERT, CT_ALERT, &mut scratch.send_record)
+                .encrypt_record(
+                    &mut self.machine,
+                    &CLOSE_NOTIFY_ALERT,
+                    CT_ALERT,
+                    &mut scratch.send_record,
+                )
                 .map_err(HandshakeError::Connection)?
                 .len(),
             #[cfg(feature = "chacha20")]
             EngineState::AppChaCha(conn) => conn
-                .encrypt_record(&CLOSE_NOTIFY_ALERT, CT_ALERT, &mut scratch.send_record)
+                .encrypt_record(
+                    &mut self.machine,
+                    &CLOSE_NOTIFY_ALERT,
+                    CT_ALERT,
+                    &mut scratch.send_record,
+                )
                 .map_err(HandshakeError::Connection)?
                 .len(),
             // Unreachable via `in_data_phase()`; return Internal
@@ -1173,6 +1251,7 @@ impl<
             }
         };
 
+        self.state.release(&mut self.machine);
         self.send_pending_len = record_len;
         self.send_acked = 0;
         self.closed = true;
@@ -1192,7 +1271,26 @@ impl<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backends::RustCrypto;
     use crate::client::{ClientParams, DefaultConfig, DefaultScratch};
+    #[cfg(all(
+        feature = "x25519-kx",
+        not(feature = "mlkem"),
+        not(feature = "p256-group")
+    ))]
+    use crate::connection::{Init, KeyShares};
+    #[cfg(all(
+        feature = "x25519-kx",
+        not(feature = "mlkem"),
+        not(feature = "p256-group")
+    ))]
+    use crate::test_machine::{Lent, OneHashAtATime};
+    #[cfg(all(
+        feature = "x25519-kx",
+        not(feature = "mlkem"),
+        not(feature = "p256-group")
+    ))]
+    use crate::traits::{KxBackend, KxGroup};
 
     /// `RecvState` compaction-eligibility (invariant I6): drained, with the
     /// record cursor advanced past 0. Over the private cursor state, so it
@@ -1267,10 +1365,78 @@ mod tests {
     ) -> TlsEngine<'_, DefaultConfig, 16384, 16645, 4096, 8> {
         TlsEngine::new(
             scratch,
+            RustCrypto,
             EngineState::Closed,
             RecordSizeLimit::from_clamped(16384),
             RecordSizeLimit::from_clamped(16384),
         )
+    }
+
+    #[cfg(all(
+        feature = "x25519-kx",
+        not(feature = "mlkem"),
+        not(feature = "p256-group")
+    ))]
+    fn engine_awaiting_server_hello<'s, 'm>(
+        scratch: &'s mut DefaultScratch,
+        mut machine: &'m mut OneHashAtATime,
+    ) -> TlsEngine<'s, Lent<'m>, 16384, 16645, 4096, 8> {
+        let (secret, share) = <<RustCrypto as KxBackend<&mut OneHashAtATime>>::X25519 as KxGroup<
+            _,
+        >>::generate(&mut machine, &mut TestRng)
+        .unwrap();
+        let conn =
+            TlsConnection::<Init<RustCrypto, &mut OneHashAtATime>, &mut OneHashAtATime>::new(
+                &mut machine,
+                [0x11; 32],
+                KeyShares::new(secret),
+            )
+            .unwrap();
+        let mut ch = [0u8; 512];
+        let (_, conn) = conn
+            .write_client_hello_to_slice_with(
+                &mut machine,
+                &mut ch,
+                share.as_slice(),
+                &crate::ClientHelloOptions::legacy(),
+            )
+            .unwrap();
+        TlsEngine::new(
+            scratch,
+            machine,
+            EngineState::WaitServerHello(conn),
+            RecordSizeLimit::from_clamped(16384),
+            RecordSizeLimit::from_clamped(16384),
+        )
+    }
+
+    #[cfg(all(
+        feature = "x25519-kx",
+        not(feature = "mlkem"),
+        not(feature = "p256-group")
+    ))]
+    #[test]
+    fn close_before_the_handshake_ends_releases_the_transcript() {
+        let mut scratch = DefaultScratch::new();
+        let mut machine = OneHashAtATime::default();
+        let mut engine = engine_awaiting_server_hello(&mut scratch, &mut machine);
+        assert!(engine.machine.open);
+        engine.close().unwrap();
+        assert!(!engine.machine.open);
+    }
+
+    #[cfg(all(
+        feature = "x25519-kx",
+        not(feature = "mlkem"),
+        not(feature = "p256-group")
+    ))]
+    #[test]
+    fn drop_before_the_handshake_ends_releases_the_transcript() {
+        let mut scratch = DefaultScratch::new();
+        let mut machine = OneHashAtATime::default();
+        drop(engine_awaiting_server_hello(&mut scratch, &mut machine));
+        assert_eq!(machine.opened, 1);
+        assert!(!machine.open);
     }
 
     // Reused-scratch reconnect: `new` must drop a previous connection's flight
@@ -1791,12 +1957,17 @@ mod tests {
         ) -> TlsEngine<'_, DefaultConfig, 16384, 16645, 4096, 8> {
             let c_ap_ts = Secret::from([0x42u8; 32]);
             let s_ap_ts = Secret::from([0x43u8; 32]);
-            let conn = TlsConnection::<AppData<Aes128GcmSha256>, RustCrypto>::from_app_secrets(
-                c_ap_ts, s_ap_ts, 0, 0,
+            let conn = TlsConnection::<AppData<Aes128GcmSha256, RustCrypto>, RustCrypto>::from_app_secrets(
+                &mut RustCrypto,
+                c_ap_ts,
+                s_ap_ts,
+                0,
+                0,
             )
             .unwrap();
             TlsEngine::new(
                 scratch,
+                RustCrypto,
                 EngineState::AppAes(conn),
                 RecordSizeLimit::from_clamped(16384),
                 RecordSizeLimit::from_clamped(16384),
@@ -1877,7 +2048,7 @@ mod tests {
     #[cfg(all(
         feature = "cipher-aes",
         not(feature = "chacha20"),
-        not(feature = "rsa")
+        not(feature = "rsa-certs")
     ))]
     mod key_update {
         use super::*;
@@ -1885,11 +2056,13 @@ mod tests {
         use crate::backends::RustCrypto;
         use crate::connection::AppData;
         use crate::newtype::Secret;
+        use crate::test_machine::{Lent, OneHashAtATime};
 
         fn app_engine(
             scratch: &mut DefaultScratch,
         ) -> TlsEngine<'_, DefaultConfig, 16384, 16645, 4096, 8> {
-            let conn = TlsConnection::<AppData<Aes128GcmSha256>, RustCrypto>::from_app_secrets(
+            let conn = TlsConnection::<AppData<Aes128GcmSha256, RustCrypto>, RustCrypto>::from_app_secrets(
+                &mut RustCrypto,
                 Secret::from([0x42u8; 32]),
                 Secret::from([0x43u8; 32]),
                 0,
@@ -1898,6 +2071,7 @@ mod tests {
             .unwrap();
             TlsEngine::new(
                 scratch,
+                RustCrypto,
                 EngineState::AppAes(conn),
                 RecordSizeLimit::from_clamped(16384),
                 RecordSizeLimit::from_clamped(16384),
@@ -1906,8 +2080,9 @@ mod tests {
 
         /// The `app_engine` client uses c_ap=[0x42], s_ap=[0x43]; the mirror
         /// server swaps them so records cross-decrypt.
-        fn mirror_server() -> TlsConnection<AppData<Aes128GcmSha256>, RustCrypto> {
-            TlsConnection::<AppData<Aes128GcmSha256>, RustCrypto>::from_app_secrets(
+        fn mirror_server() -> TlsConnection<AppData<Aes128GcmSha256, RustCrypto>, RustCrypto> {
+            TlsConnection::<AppData<Aes128GcmSha256, RustCrypto>, RustCrypto>::from_app_secrets(
+                &mut RustCrypto,
                 Secret::from([0x43u8; 32]),
                 Secret::from([0x42u8; 32]),
                 0,
@@ -1932,10 +2107,13 @@ mod tests {
             let mut server = mirror_server();
 
             let mut sbuf = [0u8; 64];
-            let kn = server.encrypt_key_update(true, &mut sbuf).unwrap().len();
+            let kn = server
+                .encrypt_key_update(&mut RustCrypto, true, &mut sbuf)
+                .unwrap()
+                .len();
             let mut ku = [0u8; 64];
             ku[..kn].copy_from_slice(&sbuf[..kn]);
-            server.apply_send_key_update().unwrap();
+            server.apply_send_key_update(&mut RustCrypto).unwrap();
 
             feed(&mut e, &ku[..kn]);
 
@@ -1953,13 +2131,18 @@ mod tests {
             let (content, ct) = server.decrypt_record(&resp[..resp_len], &mut spt).unwrap();
             assert_eq!(ct, CT_HANDSHAKE);
             assert_eq!(content, &[HS_KEY_UPDATE, 0x00, 0x00, 0x01, 0x00]);
-            server.apply_recv_key_update().unwrap();
+            server.apply_recv_key_update(&mut RustCrypto).unwrap();
 
             // Server app record under its rotated send keys decrypts through
             // the engine's rotated receive keys.
             let mut abuf = [0u8; 96];
             let an = server
-                .encrypt_record(b"rotated payload", CT_APPLICATION_DATA, &mut abuf)
+                .encrypt_record(
+                    &mut RustCrypto,
+                    b"rotated payload",
+                    CT_APPLICATION_DATA,
+                    &mut abuf,
+                )
                 .unwrap()
                 .len();
             feed(&mut e, &abuf[..an]);
@@ -1967,6 +2150,149 @@ mod tests {
             let mut out = [0u8; 96];
             let got = e.read_app(&mut out);
             assert_eq!(&out[..got], b"rotated payload");
+        }
+
+        fn lent_app_engine<'s, 'm>(
+            scratch: &'s mut DefaultScratch,
+            mut machine: &'m mut OneHashAtATime,
+        ) -> TlsEngine<'s, Lent<'m>, 16384, 16645, 4096, 8> {
+            let conn = TlsConnection::<
+                AppData<Aes128GcmSha256, &mut OneHashAtATime>,
+                &mut OneHashAtATime,
+            >::from_app_secrets(
+                &mut machine,
+                Secret::from([0x42u8; 32]),
+                Secret::from([0x43u8; 32]),
+                0,
+                0,
+            )
+            .unwrap();
+            TlsEngine::new(
+                scratch,
+                machine,
+                EngineState::AppAes(conn),
+                RecordSizeLimit::from_clamped(16384),
+                RecordSizeLimit::from_clamped(16384),
+            )
+        }
+
+        fn feed_lent(e: &mut TlsEngine<'_, Lent<'_>, 16384, 16645, 4096, 8>, bytes: &[u8]) {
+            let buf = e.recv_buffer();
+            buf[..bytes.len()].copy_from_slice(bytes);
+            e.advance(bytes.len()).unwrap();
+        }
+
+        fn keys(machine: &OneHashAtATime) -> (u32, u32) {
+            (machine.keys_imported, machine.keys_destroyed)
+        }
+
+        // The engine is still alive at every assertion below: the keys go
+        // when the connection ends, not when the engine is dropped.
+
+        #[test]
+        fn close_gives_the_application_keys_back() {
+            let mut scratch = DefaultScratch::new();
+            let mut machine = OneHashAtATime::default();
+            let mut e = lent_app_engine(&mut scratch, &mut machine);
+            assert_eq!(keys(e.machine), (2, 0));
+            e.close().unwrap();
+            assert_eq!(keys(e.machine), (2, 2));
+            // The close_notify was sealed before the key went.
+            assert_eq!(e.send_bytes()[0], CT_APPLICATION_DATA);
+            assert!(matches!(e.step().unwrap(), EngineEvent::Send(_)));
+        }
+
+        #[test]
+        fn a_close_notify_from_the_peer_gives_the_application_keys_back() {
+            let mut scratch = DefaultScratch::new();
+            let mut machine = OneHashAtATime::default();
+            let mut e = lent_app_engine(&mut scratch, &mut machine);
+            let mut server = mirror_server();
+            let mut buf = [0u8; 64];
+            let n = server
+                .encrypt_record(&mut RustCrypto, &CLOSE_NOTIFY_ALERT, CT_ALERT, &mut buf)
+                .unwrap()
+                .len();
+            feed_lent(&mut e, &buf[..n]);
+            assert!(matches!(e.step().unwrap(), EngineEvent::Closed));
+            assert_eq!(keys(e.machine), (2, 2));
+        }
+
+        #[test]
+        fn a_record_that_does_not_open_gives_the_application_keys_back() {
+            let mut scratch = DefaultScratch::new();
+            let mut machine = OneHashAtATime::default();
+            let mut e = lent_app_engine(&mut scratch, &mut machine);
+            let mut server = mirror_server();
+            let mut buf = [0u8; 64];
+            let n = server
+                .encrypt_record(&mut RustCrypto, b"payload", CT_APPLICATION_DATA, &mut buf)
+                .unwrap()
+                .len();
+            buf[n - 1] ^= 1;
+            feed_lent(&mut e, &buf[..n]);
+            assert!(e.step().is_err());
+            assert_eq!(keys(e.machine), (2, 2));
+        }
+
+        #[test]
+        fn a_record_too_large_to_buffer_gives_the_application_keys_back() {
+            let mut scratch = DefaultScratch::new();
+            let mut machine = OneHashAtATime::default();
+            let mut e = lent_app_engine(&mut scratch, &mut machine);
+            feed_lent(&mut e, &[CT_APPLICATION_DATA, 0x03, 0x03, 0xff, 0xff]);
+            assert!(matches!(
+                e.step(),
+                Err(HandshakeError::RecordTooLarge { .. })
+            ));
+            assert!(e.is_closed());
+            assert_eq!(keys(e.machine), (2, 2));
+        }
+
+        /// A requested KeyUpdate asks the machine for two keys: the receive
+        /// key, then the send key. `refuse_key_at` counts from the two the
+        /// connection started with.
+        fn requested_key_update(refuse_key_at: u32) -> (bool, OneHashAtATime) {
+            let mut scratch = DefaultScratch::new();
+            let mut machine = OneHashAtATime {
+                refuse_key_at,
+                ..OneHashAtATime::default()
+            };
+            let mut e = lent_app_engine(&mut scratch, &mut machine);
+            let mut server = mirror_server();
+            let mut buf = [0u8; 64];
+            let n = server
+                .encrypt_key_update(&mut RustCrypto, true, &mut buf)
+                .unwrap()
+                .len();
+            feed_lent(&mut e, &buf[..n]);
+            let answered = matches!(e.step(), Ok(EngineEvent::Send(_)));
+            assert_eq!(e.is_closed(), !answered);
+            if !answered {
+                let held = e.machine.keys_imported - e.machine.keys_destroyed;
+                assert_eq!(held, 0, "a failed KeyUpdate left keys in the machine");
+            }
+            drop(e);
+            (answered, machine)
+        }
+
+        #[test]
+        fn a_key_update_holds_two_keys_at_most() {
+            let (answered, machine) = requested_key_update(0);
+            assert!(answered);
+            assert_eq!(keys(&machine), (4, 4));
+            assert_eq!(machine.most_keys_held, 2);
+        }
+
+        #[test]
+        fn a_key_refused_in_a_key_update_ends_the_connection_with_no_key_held() {
+            // The receive key, then the send key after the receive key was
+            // taken.
+            for (refuse_key_at, imported) in [(3, 2), (4, 3)] {
+                let (answered, machine) = requested_key_update(refuse_key_at);
+                assert!(!answered, "request {refuse_key_at}");
+                assert_eq!(keys(&machine), (imported, imported));
+            }
         }
 
         /// A KeyUpdate(update_requested=0) is rotated silently — no response
@@ -1978,10 +2304,13 @@ mod tests {
             let mut server = mirror_server();
 
             let mut sbuf = [0u8; 64];
-            let kn = server.encrypt_key_update(false, &mut sbuf).unwrap().len();
+            let kn = server
+                .encrypt_key_update(&mut RustCrypto, false, &mut sbuf)
+                .unwrap()
+                .len();
             let mut ku = [0u8; 64];
             ku[..kn].copy_from_slice(&sbuf[..kn]);
-            server.apply_send_key_update().unwrap();
+            server.apply_send_key_update(&mut RustCrypto).unwrap();
 
             feed(&mut e, &ku[..kn]);
             // No KeyUpdate flag set ⇒ no response queued ⇒ step consumes the
@@ -1991,7 +2320,12 @@ mod tests {
 
             let mut abuf = [0u8; 96];
             let an = server
-                .encrypt_record(b"quiet rotation", CT_APPLICATION_DATA, &mut abuf)
+                .encrypt_record(
+                    &mut RustCrypto,
+                    b"quiet rotation",
+                    CT_APPLICATION_DATA,
+                    &mut abuf,
+                )
                 .unwrap()
                 .len();
             feed(&mut e, &abuf[..an]);
@@ -2011,6 +2345,7 @@ mod tests {
             let mut sbuf = [0u8; 64];
             let n = server
                 .encrypt_record(
+                    &mut RustCrypto,
                     &[HS_KEY_UPDATE, 0x00, 0x00, 0x01, 0x02],
                     CT_HANDSHAKE,
                     &mut sbuf,
@@ -2030,21 +2365,21 @@ mod tests {
         /// both under the server's current (gen-0) send keys, then rotate the
         /// server's send keys. Returns the two record byte vecs.
         fn fragmented_key_update(
-            server: &mut TlsConnection<AppData<Aes128GcmSha256>, RustCrypto>,
+            server: &mut TlsConnection<AppData<Aes128GcmSha256, RustCrypto>, RustCrypto>,
             flag: u8,
         ) -> (Vec<u8>, Vec<u8>) {
             let msg = [HS_KEY_UPDATE, 0x00, 0x00, 0x01, flag];
             let mut b1 = [0u8; 32];
             let r1 = server
-                .encrypt_record(&msg[..3], CT_HANDSHAKE, &mut b1)
+                .encrypt_record(&mut RustCrypto, &msg[..3], CT_HANDSHAKE, &mut b1)
                 .unwrap();
             let rec1 = r1.to_vec();
             let mut b2 = [0u8; 32];
             let r2 = server
-                .encrypt_record(&msg[3..], CT_HANDSHAKE, &mut b2)
+                .encrypt_record(&mut RustCrypto, &msg[3..], CT_HANDSHAKE, &mut b2)
                 .unwrap();
             let rec2 = r2.to_vec();
-            server.apply_send_key_update().unwrap();
+            server.apply_send_key_update(&mut RustCrypto).unwrap();
             (rec1, rec2)
         }
 
@@ -2084,7 +2419,12 @@ mod tests {
             // Post-update server app data decrypts under the engine's rotated keys.
             let mut abuf = [0u8; 64];
             let an = server
-                .encrypt_record(b"after frag update", CT_APPLICATION_DATA, &mut abuf)
+                .encrypt_record(
+                    &mut RustCrypto,
+                    b"after frag update",
+                    CT_APPLICATION_DATA,
+                    &mut abuf,
+                )
                 .unwrap()
                 .len();
             feed(&mut e, &abuf[..an]);
@@ -2111,7 +2451,12 @@ mod tests {
 
             let mut abuf = [0u8; 64];
             let an = server
-                .encrypt_record(b"quiet frag rotation", CT_APPLICATION_DATA, &mut abuf)
+                .encrypt_record(
+                    &mut RustCrypto,
+                    b"quiet frag rotation",
+                    CT_APPLICATION_DATA,
+                    &mut abuf,
+                )
                 .unwrap()
                 .len();
             feed(&mut e, &abuf[..an]);

@@ -36,6 +36,7 @@ pub use crate::traits::TimeSource;
 // trait, the bundled Ed25519 implementation, and its error.
 #[cfg(feature = "ecdsa")]
 pub use crate::backends::EcdsaClientAuth;
+#[cfg(feature = "ed25519")]
 pub use crate::backends::Ed25519ClientAuth;
 #[cfg(feature = "rsa")]
 pub use crate::backends::RsaClientAuth;
@@ -70,16 +71,16 @@ pub use crate::traits::cert::{CaConstraints, CertParseError, CertView, Validity}
 // material are plain byte arrays; RSA and ML-DSA need these named types).
 #[cfg(feature = "mldsa")]
 pub use crate::traits::verify_strategy::MlDsaKeyMaterial;
-#[cfg(feature = "rsa")]
+#[cfg(feature = "rsa-certs")]
 pub use crate::traits::verify_strategy::RsaKeyMaterial;
 pub use crate::traits::{
-    AeadBackend, Ed25519, SigAlgo, SigVerifierProvider, Unsupported, VerifierBackend,
-    VerifyProviderError, WithoutEd25519,
+    Ed25519, SigAlgo, SigVerifierProvider, Unsupported, VerifierBackend, VerifiesOn, VerifyError,
+    VerifyOn, VerifyProviderError, WithoutEd25519,
 };
-// Key-exchange backend surface, symmetric with `AeadBackend`: the aggregate a
+// Key-exchange backend surface: the aggregate a
 // custom `ClientConfig::Kx` names, the per-group trait it wires, and the bundled
 // `RustCrypto` group markers a downstream `KxBackend` can delegate to.
-pub use crate::traits::{KxBackend, KxGroup};
+pub use crate::traits::{KxBackend, KxError, KxGroup};
 // Wire-share / shared-secret holders a custom `KxGroup::generate` / `derive`
 // fills and returns.
 #[cfg(feature = "p256-kx")]
@@ -93,26 +94,25 @@ pub use crate::traits::kx::{CapacityError, ClientShareBuf, SharedSecretBuf};
 // `impl SigVerifierProvider<Rsa>` / `<EcdsaP256>` / etc. for one primitive.
 #[cfg(feature = "mldsa")]
 pub use crate::traits::MlDsa;
-#[cfg(feature = "rsa")]
+#[cfg(feature = "rsa-certs")]
 pub use crate::traits::Rsa;
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "ecdsa-certs")]
 pub use crate::traits::{EcdsaP256, EcdsaP384, WithoutP384};
 // Wire-signature material an external provider's `Verifier` impl consumes —
 // the `A::Sig` types it is handed. Read via `EcdsaDerSig::as_der` /
 // `MlDsaSig::as_bytes` / `RsaSig`'s public `scheme`/`bytes` fields.
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "ecdsa-certs")]
 pub use crate::backends::EcdsaDerSig;
 #[cfg(feature = "mldsa")]
 pub use crate::backends::MlDsaSig;
-#[cfg(feature = "rsa")]
+#[cfg(feature = "rsa-certs")]
 pub use crate::backends::RsaSig;
-#[cfg(feature = "rsa")]
+#[cfg(feature = "rsa-certs")]
 pub use crate::traits::RsaCertSigAlg;
 
 // Backend-author surface: types a downstream custom `ClientConfig` names to
 // implement or delegate a backend — the HKDF trait + its error, the client-auth
-// signature type + cap, the cert-parser trait, and the concrete AEAD suite
-// markers a custom `AeadBackend` substitutes a cipher into. The bundled
+// signature type + cap, the cert-parser trait, and the cipher suite markers. The bundled
 // `RustCrypto` / `DerCert` defaults live in `krabitls::backends`. The
 // `krabitls_backend_probe` crate compiles a custom backend against exactly this
 // surface, so dropping an export here fails that build.
@@ -122,7 +122,9 @@ pub use crate::aead::Aes128GcmSha256;
 pub use crate::aead::ChaCha20Poly1305Sha256;
 pub use crate::aead::CipherSuite;
 pub use crate::traits::client_auth::{ClientSignature, MAX_CLIENT_SIG_LEN};
-pub use crate::traits::{CertParser, HkdfBackendError, HkdfExpandError, HkdfSha256, Sha256};
+pub use crate::traits::{
+    AesGcmMachine, CertParser, ChaChaMachine, HkdfBackendError, HkdfExpandError, Machine,
+};
 
 // In-crate-only: alternate config impls (samples, callers write their own),
 // the WriteAppError plumbing type, the InternalError variant the engine
@@ -185,7 +187,7 @@ mod tests {
         assert_eq!(params.hostname(), "example.com");
     }
 
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "rsa-certs")]
     #[test]
     fn client_params_rsa_pin_with_oversized_modulus_errors() {
         // 257-byte modulus exceeds MAX_RSA_MODULUS_BYTES (256) — must

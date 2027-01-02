@@ -10,9 +10,9 @@
     feature = "cipher-aes",
     feature = "mlkem",
     not(feature = "chacha20"),
-    not(feature = "rsa"),
+    not(feature = "rsa-certs"),
     not(feature = "mldsa"),
-    not(feature = "ecdsa"),
+    not(feature = "ecdsa-certs"),
     // Blinding draws extra keygen entropy, shifting the seed-0 wire bytes off the
     // capture; this byte-golden fixture only reproduces with blinding off.
     not(feature = "blinding")

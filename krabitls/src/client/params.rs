@@ -68,7 +68,7 @@ impl<'a> ClientParams<'a, DefaultVerify, NoClientAuth> {
     ///
     /// Returns `Err(ModulusTooLong)` for an `Rsa` pin whose modulus
     /// exceeds `MAX_RSA_MODULUS_BYTES` (the supported RSA-1024 /
-    /// RSA-2048 sizes always fit). Under `not(feature = "rsa")` the
+    /// RSA-2048 sizes always fit). Under `not(feature = "rsa-certs")` the
     /// error enum is uninhabited.
     pub fn pinned(
         hostname: &'a str,
@@ -163,12 +163,14 @@ impl<'a, V, A> ClientParams<'a, V, A> {
     /// Switch on mutual TLS: when the server sends a `CertificateRequest`,
     /// answer with a client `Certificate` + `CertificateVerify` signed by
     /// `auth` (the private key stays inside the caller's
-    /// [`ClientAuth`](crate::client::ClientAuth) impl).
+    /// [`ClientAuth`](crate::client::ClientAuth) impl, or in the connection's
+    /// machine with [`CryptoHalEd25519Signer`](crate::backends::CryptoHalEd25519Signer)
+    /// or [`CryptoHalEcdsaP256Signer`](crate::backends::CryptoHalEcdsaP256Signer)).
     /// Changes the params' policy type to
     /// [`WithClientAuth`](crate::client::WithClientAuth) — name it via the
     /// stream's `A` parameter if you need to spell the resulting type.
     ///
-    /// Only Ed25519 client certificates are supported today. krabitls inspects
+    /// A single-certificate chain is sent. krabitls inspects
     /// the server's `CertificateRequest.signature_algorithms` and declines the
     /// request (no `Certificate`/`CertificateVerify`) when the signer's
     /// [`scheme`](crate::client::ClientAuth::scheme) isn't among those advertised, rather than
@@ -177,8 +179,8 @@ impl<'a, V, A> ClientParams<'a, V, A> {
     /// The signer's lifetime is independent of the hostname's, so a
     /// shorter-lived signer is fine.
     // The signer type is only wrapped here; that it implements
-    // `ClientAuth<R>` for the connection RNG is enforced at `connect`, where
-    // `R` is known (`WithClientAuth<T>: ClientAuthSign<R>` requires it).
+    // `ClientAuth<R, H>` for the connection RNG and machine is enforced at
+    // `connect`, where both are known (`WithClientAuth<T>: ClientAuthSign<R, H>`).
     pub fn with_client_auth<'b, T: ?Sized>(
         self,
         auth: &'b T,

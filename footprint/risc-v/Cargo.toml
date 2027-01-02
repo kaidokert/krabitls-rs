@@ -31,6 +31,10 @@ chacha20 = ["footprint_handshakes/chacha20"]
 cert-der = ["footprint_handshakes/cert-der"]
 cipher-aes = ["footprint_handshakes/cipher-aes"]
 canned-replay = ["footprint_handshakes/canned-replay"]
+# Asymmetric crypto on `krabi-crypto-hal` software machines; `hal-rsa` for the
+# RSA rows.
+hal = ["footprint_handshakes/hal"]
+hal-rsa = ["hal", "rsa", "footprint_handshakes/hal-rsa"]
 full-stack = ["footprint_handshakes/full-stack"]
 bigint-heapless = ["footprint_handshakes/bigint-heapless"]
 

@@ -4,7 +4,7 @@
 // variants, so callers can name and match on the full chain through
 // `client::error::*` without reaching into private modules.
 pub use crate::aead::{DecryptError, EncryptError};
-pub use crate::client_flight::ClientFinishedError;
+pub use crate::client_flight::{ClientAuthFlightError, ClientFinishedError};
 pub use crate::connection::ConnectionError;
 pub use crate::errors::{ClientHelloError, ParseError};
 pub use crate::hkdf::{HkdfLabelError, TranscriptError};

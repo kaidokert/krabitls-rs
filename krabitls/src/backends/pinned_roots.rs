@@ -10,17 +10,21 @@
 //! step), so a deep chain costs the same stack as a shallow one; peak tracks the
 //! most expensive single link's verify.
 //!
+//! Fingerprints are hashed on the connection's machine while the handshake's
+//! transcript hash is open, so a ledger with a [`Anchor::Fingerprint`] or
+//! [`Anchor::SpkiFingerprint`] needs a machine with a second hash state.
+//!
 //! Trust flows down from the pinned fingerprint / stored anchor through
 //! signatures; there is no CA-bundle path building and no revocation (CRL/OCSP)
 //! — the ledger is updated out-of-band.
 
 use core::marker::PhantomData;
 
-use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::traits::Machine;
 use crate::traits::cert::{CertParseError, CertParser, CertView};
-use crate::traits::verify_provider::VerifierBackend;
+use crate::traits::verify_provider::{VerifierBackend, VerifiesOn};
 use crate::traits::verify_strategy::{
     CertChainView, Clock, LinkErr, NoClock, PrepareLeafErr, PreparedVerifier, Trusted,
     VerifyStrategy, prepare_leaf, verify_link,
@@ -111,10 +115,12 @@ pub enum PinnedRootsError {
     Parse(#[from] CertParseError),
     #[error("per-link signature did not verify")]
     LinkSignatureInvalid,
-    #[cfg(feature = "rsa")]
+    #[error("the machine failed while hashing a cert or verifying a link")]
+    Machine,
+    #[cfg(feature = "rsa-certs")]
     #[error("intermediate cert outer signatureAlgorithm not recognized")]
     UnknownLinkSigAlg,
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "rsa-certs")]
     #[error("RSA verifier construction failed for an issuer cert")]
     RsaVerifierInvalid,
     #[cfg(feature = "mldsa")]
@@ -138,9 +144,10 @@ impl From<LinkErr> for PinnedRootsError {
     fn from(e: LinkErr) -> Self {
         match e {
             LinkErr::LinkSignatureInvalid => PinnedRootsError::LinkSignatureInvalid,
-            #[cfg(feature = "rsa")]
+            LinkErr::Machine => PinnedRootsError::Machine,
+            #[cfg(feature = "rsa-certs")]
             LinkErr::UnknownLinkSigAlg => PinnedRootsError::UnknownLinkSigAlg,
-            #[cfg(feature = "rsa")]
+            #[cfg(feature = "rsa-certs")]
             LinkErr::RsaVerifierInvalid => PinnedRootsError::RsaVerifierInvalid,
             #[cfg(feature = "mldsa")]
             LinkErr::MlDsaVerifierInvalid => PinnedRootsError::MlDsaVerifierInvalid,
@@ -159,16 +166,23 @@ impl<C: CertParser, K, const CAP: usize> PinnedRoots<'_, C, K, CAP> {
     /// `SpkiFingerprint` (SPKI SHA-256) anchor. The SPKI hash is only computed
     /// when at least one such anchor is present, so a fingerprint-only ledger
     /// pays nothing.
-    fn anchor_matches(&self, cert_der: &[u8]) -> Result<bool, PinnedRootsError> {
+    fn anchor_matches<H: Machine>(
+        &self,
+        machine: &mut H,
+        cert_der: &[u8],
+    ) -> Result<bool, PinnedRootsError> {
         if self
             .anchors
             .iter()
             .any(|a| matches!(a, Anchor::Fingerprint(_)))
         {
-            let full = Sha256::digest(cert_der);
+            let mut full = [0u8; 32];
+            machine
+                .digest(cert_der, &mut full)
+                .map_err(|_| PinnedRootsError::Machine)?;
             for a in self.anchors {
                 if let Anchor::Fingerprint(fp) = a
-                    && bool::from(full.as_slice().ct_eq(&fp[..]))
+                    && bool::from(full.ct_eq(fp))
                 {
                     return Ok(true);
                 }
@@ -179,10 +193,13 @@ impl<C: CertParser, K, const CAP: usize> PinnedRoots<'_, C, K, CAP> {
             .iter()
             .any(|a| matches!(a, Anchor::SpkiFingerprint(_)))
         {
-            let spki = Sha256::digest(C::spki_der(cert_der)?);
+            let mut spki = [0u8; 32];
+            machine
+                .digest(C::spki_der(cert_der)?, &mut spki)
+                .map_err(|_| PinnedRootsError::Machine)?;
             for a in self.anchors {
                 if let Anchor::SpkiFingerprint(fp) = a
-                    && bool::from(spki.as_slice().ct_eq(&fp[..]))
+                    && bool::from(spki.ct_eq(fp))
                 {
                     return Ok(true);
                 }
@@ -255,11 +272,16 @@ where
     // unioning into the handshake driver's frame — the walk shares, not adds to,
     // the handshake stack peak.
     #[inline(never)]
-    fn verify_chain<'chain, 'src, 'slot>(
+    fn verify_chain<'chain, 'src, 'slot, H>(
         &self,
+        machine: &mut H,
         chain: CertChainView<'chain, 'src>,
         slot: &'slot mut Option<PreparedVerifier<P>>,
-    ) -> Result<Trusted<'slot, P>, Self::Error> {
+    ) -> Result<Trusted<'slot, P>, Self::Error>
+    where
+        H: Machine,
+        P: VerifiesOn<H>,
+    {
         let certs = chain.certs;
         if certs.is_empty() {
             return Err(PinnedRootsError::EmptyChain);
@@ -278,7 +300,7 @@ where
         let mut anchored = false;
         let mut i = 0usize;
         while i < certs.len() {
-            if self.anchor_matches(certs[i])? {
+            if self.anchor_matches(machine, certs[i])? {
                 // Anchor reached: links below are already verified, its own
                 // signature is irrelevant (the pin is the trust). A transmitted
                 // fingerprint/SPKI-matched cert is still validity-checked; a
@@ -295,7 +317,7 @@ where
                 break;
             }
             let parent = C::parse(certs[i + 1])?;
-            verify_link::<P>(&child, &parent)?;
+            verify_link::<H, P>(machine, &child, &parent)?;
             require_issuer_ca::<C>(certs[i + 1], i)?;
             child = parent;
             i += 1;
@@ -305,8 +327,9 @@ where
             // `child` is the top presented cert. Accept if a stored anchor cert
             // signed it (a CA with pathLen room for the `i` intermediates below).
             // A malformed / unsupported / rejected anchor is skipped so a later
-            // good anchor in the ledger still gets its chance — every step is
-            // fail-soft (`is_ok`), never `?`, to keep the ledger order-independent.
+            // good anchor in the ledger still gets its chance, which keeps the
+            // ledger order-independent. A machine that fails gives no verdict
+            // on any anchor, so that ends the walk.
             for anchor in self.anchors {
                 let Anchor::Cert(anchor_der) = anchor else {
                     continue;
@@ -314,10 +337,15 @@ where
                 let Ok(anchor_view) = C::parse(anchor_der) else {
                     continue;
                 };
-                if require_issuer_ca::<C>(anchor_der, i).is_ok()
-                    && verify_link::<P>(&child, &anchor_view).is_ok()
-                    && self.check_validity_of(anchor_der, &anchor_view).is_ok()
-                {
+                if require_issuer_ca::<C>(anchor_der, i).is_err() {
+                    continue;
+                }
+                match verify_link::<H, P>(machine, &child, &anchor_view) {
+                    Ok(()) => {}
+                    Err(LinkErr::Machine) => return Err(PinnedRootsError::Machine),
+                    Err(_) => continue,
+                }
+                if self.check_validity_of(anchor_der, &anchor_view).is_ok() {
                     anchored = true;
                     break;
                 }
@@ -338,11 +366,13 @@ where
 mod tests {
     use super::*;
     use crate::backends::{DerCert, RustCrypto};
+    use crate::test_machine::{MachineFaults, OneHashAtATime};
     use crate::traits::cert::CertParseError;
     #[cfg(feature = "cert-der")]
     use crate::traits::time::tests::FixedTime;
     #[cfg(feature = "cert-der")]
     use crate::traits::verify_strategy::Clocked;
+    use sha2::{Digest, Sha256};
 
     // A locally-minted ECDSA-P256 chain: ca0 (self-signed root) → ca1 … ca8
     // (intermediates) → leaf. Regenerate via testdata/certs_chain (openssl).
@@ -392,10 +422,67 @@ mod tests {
         anchors: &[Anchor<'_>],
         chain: &[&[u8]],
     ) -> Result<(), PinnedRootsError> {
+        run_on::<RustCrypto, RustCrypto, CAP>(&mut RustCrypto, anchors, chain)
+    }
+
+    fn run_on<H: Machine, P: VerifiesOn<H>, const CAP: usize>(
+        machine: &mut H,
+        anchors: &[Anchor<'_>],
+        chain: &[&[u8]],
+    ) -> Result<(), PinnedRootsError> {
         let pr: PinnedRoots<DerCert, NoClock, CAP> = PinnedRoots::new(anchors);
-        let mut slot: Option<PreparedVerifier<RustCrypto>> = None;
-        VerifyStrategy::<RustCrypto>::verify_chain(&pr, CertChainView { certs: chain }, &mut slot)
+        let mut slot: Option<PreparedVerifier<P>> = None;
+        VerifyStrategy::<P>::verify_chain(&pr, machine, CertChainView { certs: chain }, &mut slot)
             .map(|_| ())
+    }
+
+    #[test]
+    fn fingerprints_are_hashed_on_the_machine() {
+        for anchor in [
+            Anchor::Fingerprint(fp(ROOT)),
+            Anchor::SpkiFingerprint(spki_fp(ROOT)),
+        ] {
+            let mut machine = OneHashAtATime::default();
+            assert_eq!(
+                run_on::<_, RustCrypto, 12>(&mut machine, &[anchor], &FULL_CHAIN),
+                Ok(())
+            );
+            assert!(machine.opened > 0);
+            assert!(!machine.open);
+
+            let mut failing = OneHashAtATime {
+                fail_at: 1,
+                ..OneHashAtATime::default()
+            };
+            assert_eq!(
+                run_on::<_, RustCrypto, 12>(&mut failing, &[anchor], &FULL_CHAIN),
+                Err(PinnedRootsError::Machine)
+            );
+        }
+    }
+
+    #[test]
+    fn a_machine_failure_on_a_link_is_not_a_verdict() {
+        // Between two presented certs.
+        assert_eq!(
+            run_on::<_, MachineFaults<RustCrypto>, 12>(
+                &mut RustCrypto,
+                &[Anchor::Fingerprint(fp(ROOT))],
+                &FULL_CHAIN
+            ),
+            Err(PinnedRootsError::Machine)
+        );
+        // Between the top presented cert and a stored anchor. The second
+        // anchor is not tried on a machine that has failed.
+        assert_eq!(
+            run_on::<_, MachineFaults<RustCrypto>, 12>(
+                &mut RustCrypto,
+                &[Anchor::Cert(ROOT), Anchor::Cert(ROOT_RENEWED)],
+                &[CA1]
+            ),
+            Err(PinnedRootsError::Machine)
+        );
+        assert_eq!(run::<12>(&[Anchor::Cert(ROOT)], &[CA1]), Ok(()));
     }
 
     #[test]
@@ -555,6 +642,7 @@ mod tests {
         assert!(
             VerifyStrategy::<RustCrypto>::verify_chain(
                 &in_window,
+                &mut RustCrypto,
                 CertChainView {
                     certs: &NO_ROOT_CHAIN
                 },
@@ -566,6 +654,7 @@ mod tests {
         assert_eq!(
             VerifyStrategy::<RustCrypto>::verify_chain(
                 &expired,
+                &mut RustCrypto,
                 CertChainView {
                     certs: &NO_ROOT_CHAIN
                 },
@@ -597,6 +686,7 @@ mod tests {
         assert_eq!(
             VerifyStrategy::<RustCrypto>::verify_chain(
                 &expired,
+                &mut RustCrypto,
                 CertChainView { certs: &FULL_CHAIN },
                 &mut slot,
             )
@@ -609,6 +699,7 @@ mod tests {
         assert!(
             VerifyStrategy::<RustCrypto>::verify_chain(
                 &in_window,
+                &mut RustCrypto,
                 CertChainView { certs: &FULL_CHAIN },
                 &mut slot2,
             )

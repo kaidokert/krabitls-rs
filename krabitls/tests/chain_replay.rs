@@ -11,7 +11,7 @@
     feature = "x25519-kx",
     feature = "cert-der",
     not(feature = "chacha20"),
-    not(feature = "rsa"),
+    not(feature = "rsa-certs"),
     not(feature = "mldsa"),
     not(feature = "mlkem"),
     not(feature = "blinding")

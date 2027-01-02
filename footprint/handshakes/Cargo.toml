@@ -51,6 +51,22 @@ full-stack = ["krabitls/rsa", "krabitls/rsa-1024", "krabitls/ecdsa", "krabitls/m
 # default per-role FixedUInt carrier.
 bigint-heapless = ["krabitls/bigint-heapless"]
 jedisct = ["krabitls/jedisct"]
+# Every row's verification, key exchange and client signature on
+# `hal::HalMachine`, assembled from the primitive crates' `krabi-crypto-hal`
+# software machines. Pair `rsa` rows with `hal-rsa`.
+hal = [
+    "dep:krabi-crypto-hal",
+    "dep:ed25519_heapless",
+    "dep:krabiecdsa",
+    "dep:rsa",
+    "dep:modmath",
+    "dep:fixed-bigint",
+    "dep:const-num-traits",
+    "dep:hmac",
+    "dep:sha2",
+    "dep:rand_core",
+]
+hal-rsa = ["hal", "rsa", "krabitls/rsa-crypto-hal"]
 # Full handshake via `DefaultStream::connect` against the captured seed-0
 # fixtures (SeededRng + CannedTransport), now in the krabitls_fixtures crate.
 canned-replay = ["dep:krabitls_fixtures"]
@@ -64,6 +80,16 @@ ip-host = ["krabitls/ip-host"]
 krabitls = { path = "../../krabitls", default-features = false, features = ["dev-utils", "x25519-kx"] }
 krabitls_fixtures = { path = "../../krabitls_fixtures", default-features = false, optional = true }
 critical-section = "1"
+krabi-crypto-hal = { version = "0.1", optional = true }
+ed25519_heapless = { version = "0.7.1", default-features = false, features = ["sha512-sha2", "krabi-crypto-hal"], optional = true }
+krabiecdsa = { version = "0.8.2", default-features = false, features = ["krabi-crypto-hal"], optional = true }
+rsa = { package = "rsa_heapless", version = "0.8.0-alpha.1", default-features = false, features = ["krabi-crypto-hal", "modmath"], optional = true }
+modmath = { version = "0.7.2", default-features = false, features = ["krabi-crypto-hal"], optional = true }
+fixed-bigint = { version = "0.7.0", default-features = false, features = ["use-unsafe", "zeroize", "cios"], optional = true }
+const-num-traits = { version = "0.4.0", default-features = false, features = ["ct"], optional = true }
+hmac = { version = "0.13", default-features = false, optional = true }
+sha2 = { version = "0.11", default-features = false, optional = true }
+rand_core = { version = "0.10", default-features = false, optional = true }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
