@@ -540,6 +540,10 @@ impl<
         .map_err(HandshakeError::Connection)?;
 
         if matches!(step, FlightStep::Ready) {
+            debug_assert_eq!(
+                self.recv.filled, end,
+                "bytes buffered past the server Finished"
+            );
             self.finalize_and_finish(params, rng)?;
         }
         Ok(())
@@ -667,7 +671,8 @@ impl<
         };
 
         // The client-auth flight plaintext is built into the idle `recv_record`
-        // buffer (the server flight already lives in the reassembler), avoiding
+        // buffer (the server flight already lives in the reassembler, and
+        // `recv_buffer` reads no further than the server Finished), avoiding
         // a ~1.6 KB stack frame. `recv_record` and `send_record` are disjoint
         // `scratch` fields, so the borrows don't conflict.
         let peer_limit = self.peer_recv_limit.get();
@@ -1022,7 +1027,26 @@ impl<
         if self.recv.plaintext_parked() {
             return &mut [];
         }
-        &mut self.scratch.recv_record[self.recv.filled..]
+        let filled = self.recv.filled;
+        if self.state.in_data_phase() {
+            return &mut self.scratch.recv_record[filled..];
+        }
+        // The client-auth flight is built in `recv_record` once the server
+        // Finished is processed, so a handshake read stops at the end of the
+        // record being framed and nothing the server sent after it is buffered.
+        let start = self.recv.next_record;
+        let buffered = filled - start;
+        let need = if buffered < TLS_HEADER {
+            TLS_HEADER - buffered
+        } else {
+            let length = u16::from_be_bytes([
+                self.scratch.recv_record[start + 3],
+                self.scratch.recv_record[start + 4],
+            ]);
+            (TLS_HEADER + usize::from(length)).saturating_sub(buffered)
+        };
+        let end = (filled + need).min(RECV);
+        &mut self.scratch.recv_record[filled..end]
     }
 
     /// Acknowledge `n` bytes written into `recv_buffer()`. `advance(n > 0)`
