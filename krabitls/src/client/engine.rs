@@ -157,6 +157,10 @@ pub(crate) struct TlsEngine<
     pub(crate) handshake_finished_pending_ack: bool,
 
     pub(crate) closed: bool,
+    /// Set by the peer's `close_notify` or a local close. A connection closed
+    /// by a fatal error leaves it unset, so a later read is not mistaken for
+    /// the end of the stream.
+    pub(crate) orderly_close: bool,
 
     /// RFC 8449 limit we advertised; caps incoming protected record body.
     pub(crate) our_recv_limit: RecordSizeLimit,
@@ -197,6 +201,7 @@ impl<
             pending_handshake_done: false,
             handshake_finished_pending_ack: false,
             closed: false,
+            orderly_close: false,
             our_recv_limit,
             peer_recv_limit,
             ph: PostHandshakeReasm::default(),
@@ -761,7 +766,12 @@ impl<
                 return Ok(EngineEvent::Closed);
             }
 
-            match self.frame_one_record()? {
+            // A framing error leaves the bad header in place, so it is as
+            // fatal as a bad record.
+            let framed = self
+                .frame_one_record()
+                .inspect_err(|_| self.closed = true)?;
+            match framed {
                 Framed::Need => return Ok(EngineEvent::Recv),
                 Framed::Record {
                     start,
@@ -872,6 +882,7 @@ impl<
                 let description = self.scratch.recv_record[body_offset + 1];
                 if level == 1 && description == 0 {
                     self.closed = true;
+                    self.orderly_close = true;
                     Ok(())
                 } else {
                     Err(HandshakeError::Connection(ConnectionError::Alert {
@@ -1156,6 +1167,7 @@ impl<
     pub(crate) fn mark_terminal(&mut self) {
         self.state = EngineState::Closed;
         self.closed = true;
+        self.orderly_close = false;
         self.send_pending_len = 0;
         self.send_acked = 0;
         self.handshake_finished_pending_ack = false;
@@ -1173,6 +1185,7 @@ impl<
         }
         if !self.state.in_data_phase() {
             self.closed = true;
+            self.orderly_close = true;
             return Ok(());
         }
 
@@ -1200,6 +1213,7 @@ impl<
         self.send_pending_len = record_len;
         self.send_acked = 0;
         self.closed = true;
+        self.orderly_close = true;
         Ok(())
     }
 
@@ -1425,12 +1439,15 @@ mod tests {
         e.handshake_finished_pending_ack = true;
         e.pending_handshake_done = true;
         e.closed = false;
+        // A local close whose `close_notify` then failed to send.
+        e.orderly_close = true;
         e.mark_terminal();
         assert_eq!(e.send_pending_len, 0);
         assert_eq!(e.send_acked, 0);
         assert!(!e.handshake_finished_pending_ack);
         assert!(!e.pending_handshake_done);
         assert!(e.closed);
+        assert!(!e.orderly_close);
         assert!(matches!(e.state, EngineState::Closed));
     }
 
