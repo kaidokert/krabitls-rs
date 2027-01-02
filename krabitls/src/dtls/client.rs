@@ -611,9 +611,11 @@ impl<S: DtlsSuite> DtlsClient<S> {
                 out,
             )
             .map_err(|_| DtlsClientError::BufferTooSmall)?;
-        transport.send(sealed).map_err(DtlsClientError::Transport)?;
+        // The sequence number is spent once sealed: a transport may have put the
+        // datagram on the wire before reporting an error, and sealing another
+        // payload under the same number would reuse the AEAD nonce.
         self.send_seq += 1;
-        Ok(())
+        transport.send(sealed).map_err(DtlsClientError::Transport)
     }
 
     /// Receive and decrypt the next epoch-3 application_data record into `buf`,
@@ -1340,6 +1342,56 @@ mod tests {
             client.send(&mut transport, &[0u8; 16], &mut out),
             Err(DtlsClientError::RecordSizeLimit)
         );
+    }
+
+    /// A transport that reports an error for a datagram it did transmit.
+    #[cfg(feature = "cipher-aes")]
+    struct SentThenFailedTransport;
+
+    #[cfg(feature = "cipher-aes")]
+    impl DatagramTransport for SentThenFailedTransport {
+        type Error = ();
+        fn send(&mut self, _datagram: &[u8]) -> Result<(), ()> {
+            Err(())
+        }
+        fn recv(&mut self, _buf: &mut [u8]) -> Result<Option<usize>, ()> {
+            Ok(None)
+        }
+    }
+
+    /// A send the transport reports as failed still spends its sequence
+    /// number, so the next record is sealed under a fresh nonce.
+    #[cfg(feature = "cipher-aes")]
+    #[test]
+    fn a_failed_send_spends_its_sequence_number() {
+        use crate::aead::Aes128GcmSha256 as Suite;
+        use crate::backends::RustCrypto;
+        use crate::newtype::Secret;
+        use zeroize::Zeroizing;
+
+        let key = Secret::new(Zeroizing::new([0x3cu8; 32]));
+        let mut client = DtlsClient::<Suite> {
+            client_app: EpochKeys::<Suite>::derive::<RustCrypto>(&key).unwrap(),
+            server_app: EpochKeys::<Suite>::derive::<RustCrypto>(&key).unwrap(),
+            send_seq: 0,
+            recv_hint: 0,
+            server_replay: ReplayWindow::new(),
+            fin_flight: [0u8; 128],
+            fin_flight_len: 0,
+            fin_resends_left: 0,
+            recv_cid_len: 0,
+            send_cid: [0u8; MAX_CID_LEN],
+            send_cid_len: 0,
+            recv_stash: [0u8; MAX_DATAGRAM],
+            recv_stash_len: 0,
+            peer_record_limit: None,
+        };
+        let mut out = [0u8; 128];
+        assert_eq!(
+            client.send(&mut SentThenFailedTransport, b"first", &mut out),
+            Err(DtlsClientError::Transport(()))
+        );
+        assert_eq!(client.send_seq, 1);
     }
 
     /// A control record coalesced before application data in one datagram must
